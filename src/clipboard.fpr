@@ -1,0 +1,126 @@
+# clipboard.fpr -- declarative clipboard-copy browser capability for std/live pages.
+#
+# Modeled on std/signkey.fpr using std/javascript (zero raw JS).
+# Supports zero-roundtrip copy buttons via data-copy-* attributes (under the 50 ms
+# acknowledgement budget) as well as server-emitted Live.Emit sid "clipboard" orders.
+
+JS = use "std/javascript".
+G = use "std/view".
+J = use "std/json".
+L = use "std/list".
+
+Engine = Record {
+  copied : String,
+  failed : String
+}.
+
+engine : { enc : m -> Wire | r } -> (String -> m) -> (String -> m) -> Engine .
+engine codec copied failed = {
+  copied = G.openWire 1 "*" codec (copied ""),
+  failed = G.openWire 1 "*" codec (failed "")
+}.
+
+Order = Type (Copy String String).
+
+order : Order -> String .
+order o = case o of
+  Copy label text -> J.render (J.object [("label", J.Text label), ("text", J.Text text)]).
+
+# Declarative attributes for zero-roundtrip copy buttons:
+copyText : String -> String -> List G.Attr .
+copyText label text = [
+  G.Att "type" "button",
+  G.Att "data-copy-label" label,
+  G.Att "data-copy-text" text].
+
+copyPath : String -> String -> List G.Attr .
+copyPath label path = [
+  G.Att "type" "button",
+  G.Att "data-copy-label" label,
+  G.Att "data-copy-path" path].
+
+copyMarkdown : String -> String -> String -> List G.Attr .
+copyMarkdown label alt path = [
+  G.Att "type" "button",
+  G.Att "data-copy-label" label,
+  G.Att "data-copy-md-alt" alt,
+  G.Att "data-copy-md-path" path].
+
+copyHtml : String -> String -> String -> List G.Attr .
+copyHtml label alt path = [
+  G.Att "type" "button",
+  G.Att "data-copy-label" label,
+  G.Att "data-copy-html-alt" alt,
+  G.Att "data-copy-html-path" path].
+
+# ---- JS AST generation -------------------------------------------------------
+
+script : Engine -> String .
+script e =
+  JS.program [JS.Strict, JS.Do (JS.Call (JS.Function Nil (configNode e :: engineNodes Unit)) Nil)].
+
+configNode : Engine -> JS.Statement .
+configNode e = JS.Const "CLIP" (JS.Object [
+  ("copied", JS.Text e.copied),
+  ("failed", JS.Text e.failed)]).
+
+n x = JS.Name x.
+t x = JS.Text x.
+f o x = JS.Field o x.
+call g args = JS.Call g args.
+m o x args = JS.Call (JS.Field o x) args.
+fn1 a body = JS.Function [a] body.
+ret x = JS.Return x.
+aw x = JS.Await x.
+doM o x args = JS.Do (m o x args).
+bin op a b = JS.Binary op a b.
+
+jsTell u = JS.Define "tell" ["msg", "args"] [
+  doM (n "document") "dispatchEvent" [JS.New (n "CustomEvent") [t "live:send",
+    JS.Object [("detail", JS.Object [("msg", n "msg"), ("arg", m (n "JSON") "stringify" [n "args"])])]]]].
+
+jsWrite u = JS.AsyncDefine "writeClip" ["label", "text"] [
+  JS.Try [
+    JS.If (JS.Unary JS.Not (JS.OptionalField (f (n "navigator") "clipboard") "writeText")) [
+      JS.Throw (JS.New (n "Error") [t "clipboard unavailable"])] [],
+    JS.Do (aw (m (f (n "navigator") "clipboard") "writeText" [n "text"])),
+    JS.Do (call (n "tell") [f (n "CLIP") "copied", JS.Array [n "label"]])]
+    "e" [
+    JS.Do (call (n "tell") [f (n "CLIP") "failed", JS.Array [call (n "String") [bin JS.Or (JS.OptionalField (n "e") "message") (n "e")]]])] []].
+
+jsEscAttr u = JS.Define "escHtml" ["s"] [
+  ret (m (m (m (call (n "String") [n "s"]) "replace" [JS.Pattern "&" "g", t "&amp;"]) "replace" [JS.Pattern "\"" "g", t "&quot;"]) "replace" [JS.Pattern "<" "g", t "&lt;"])].
+
+jsResolve u = JS.Define "resolveText" ["el"] [
+  JS.Const "raw" (m (n "el") "getAttribute" [t "data-copy-text"]),
+  JS.If (bin JS.NotEqual (n "raw") JS.Null) [ret (n "raw")] [],
+  JS.Const "path" (m (n "el") "getAttribute" [t "data-copy-path"]),
+  JS.If (bin JS.NotEqual (n "path") JS.Null) [ret (bin JS.Add (f (n "location") "origin") (n "path"))] [],
+  JS.Const "mdPath" (m (n "el") "getAttribute" [t "data-copy-md-path"]),
+  JS.If (bin JS.NotEqual (n "mdPath") JS.Null) [
+    JS.Const "alt" (bin JS.Or (m (n "el") "getAttribute" [t "data-copy-md-alt"]) (t "image")),
+    ret (bin JS.Add (bin JS.Add (bin JS.Add (t "![") (n "alt")) (t "](")) (bin JS.Add (bin JS.Add (f (n "location") "origin") (n "mdPath")) (t ")")))] [],
+  JS.Const "htmlPath" (m (n "el") "getAttribute" [t "data-copy-html-path"]),
+  JS.If (bin JS.NotEqual (n "htmlPath") JS.Null) [
+    JS.Const "alt" (call (n "escHtml") [bin JS.Or (m (n "el") "getAttribute" [t "data-copy-html-alt"]) (t "image")]),
+    JS.Const "url" (call (n "escHtml") [bin JS.Add (f (n "location") "origin") (n "htmlPath")]),
+    ret (bin JS.Add (bin JS.Add (bin JS.Add (t "<img src=\"") (n "url")) (t "\" alt=\"")) (bin JS.Add (n "alt") (t "\">")))] [],
+  ret JS.Null].
+
+jsClick u = doM (n "document") "addEventListener" [t "click", fn1 "e" [
+  JS.Const "tgt" (f (n "e") "target"),
+  JS.If (bin JS.Or (JS.Unary JS.Not (n "tgt")) (JS.Unary JS.Not (JS.OptionalField (n "tgt") "closest"))) [JS.ReturnVoid] [],
+  JS.Const "el" (m (n "tgt") "closest" [t "[data-copy-text],[data-copy-path],[data-copy-md-path],[data-copy-html-path]"]),
+  JS.If (JS.Unary JS.Not (n "el")) [JS.ReturnVoid] [],
+  JS.Const "val" (call (n "resolveText") [n "el"]),
+  JS.If (bin JS.Equal (n "val") JS.Null) [JS.ReturnVoid] [],
+  JS.Const "label" (bin JS.Or (m (n "el") "getAttribute" [t "data-copy-label"]) (t "Copied")),
+  JS.Do (call (n "writeClip") [n "label", n "val"])]].
+
+jsOrders u = doM (n "document") "addEventListener" [t "live:clipboard", fn1 "e" [
+  JS.Let "o" JS.Null,
+  JS.Try [JS.Do (JS.AssignValue (n "o") (m (n "JSON") "parse" [f (n "e") "detail"]))] "_e" [JS.ReturnVoid] [],
+  JS.If (bin JS.Or (JS.Unary JS.Not (n "o")) (bin JS.NotEqual (JS.Unary JS.TypeOf (f (n "o") "text")) (t "string"))) [JS.ReturnVoid] [],
+  JS.Do (call (n "writeClip") [bin JS.Or (f (n "o") "label") (t "Copied"), f (n "o") "text"])]].
+
+engineNodes u = [jsTell u, jsWrite u, jsEscAttr u, jsResolve u, jsClick u, jsOrders u].

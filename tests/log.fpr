@@ -87,7 +87,17 @@ main =
   catAfter = mustOk "append tomb" (Log.appendRecord [pub1] dir tombRec);
   refsAfter = Log.referencedHashes catAfter;
 
-  # 7. Tampered signature must fail verifyRecord
+  # 7. Browser std/signkey-prefixed Ed25519 signature must also verify
+  browserPayload = Log.RecPublish {
+    id = "img-browser-1", rev = 1, prev = "", pubkey = pub1, title = "Pasted Screenshot",
+    description = "", tags = Nil, visibility = "public",
+    mime = "image/png", ext = "png", width = 800, height = 600,
+    thumb = v1, preview = O.None, full = v2, ts = 260 };
+  browserSig = mustOk "browser sig" (Crypto.signHex seed1Hex (strcat "fpr-signkey/v1\n" (Log.signingMessage browserPayload)));
+  browserRec = { v = Log.recordVersion, payload = browserPayload, sig = browserSig };
+  browserVerifyRes = Log.verifyRecord browserRec;
+
+  # 8. Tampered signature must fail verifyRecord
   tampered = { pubRec1 | sig = D.sha256 "bad" + D.sha256 "sig" };
   tamperedRes = Log.verifyRecord tampered;
 
@@ -98,6 +108,7 @@ main =
     Test.that "Ed25519 verify rejects wrong public key" (not sigBadKey),
     Test.that "unauthorized revision is rejected" (isErr unauthRes),
     Test.that "tampered record signature is rejected" (isErr tamperedRes),
+    Test.that "browser std/signkey-prefixed Ed25519 record verifies" (not (isErr browserVerifyRes)),
     Test.equal "catalogue replays all 5 valid records" 5 catBefore.recordCount,
     Test.equal "handle resolves for registered pubkey" "@jason" (Log.handleForPubkey catBefore pub1),
     Test.equal "img1 latest rev is 2" (O.Some 2) (O.map (fn e -> e.latest.rev) (Log.getImage catBefore "img1")),

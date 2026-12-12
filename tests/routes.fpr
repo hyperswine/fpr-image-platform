@@ -1,11 +1,17 @@
 profile extbase.
-# tests/routes.fpr -- URL routing, HTTP status codes, titles, and std/ui view rendering tests.
+# tests/routes.fpr -- URL routing, HTTP status codes, titles, std/ui view rendering,
+#                     and Milestone 2 browser upload + signkey + copy-link + tombstone flows.
 App = use "../src/app".
+Clip = use "../src/clipboard".
+Up = use "../src/uploader".
 Log = use "../src/log".
 Crypto = use "../src/crypto".
+Live = use "std/live".
 Test = use "std/test".
 D = use "std/digest".
+F = use "std/file".
 G = use "std/view".
+J = use "std/json".
 S = use "std/string".
 O = use "std/option".
 
@@ -14,6 +20,19 @@ mustOk label r = case r of Ok v -> v | Err why -> error "{label}: {why}".
 
 renderedHtml : G.Node -> String .
 renderedHtml node = case G.renderStyled node of (statics, _) -> strJoin "" statics.
+
+mkProj : App.Route -> Log.Catalogue -> List String -> String -> App.Proj .
+mkProj route cat ops pub = {
+  route = route,
+  cat = cat,
+  operators = ops,
+  pubkey = pub,
+  keyError = "",
+  uploadStatus = "",
+  uploadError = "",
+  uploadVisibility = "public",
+  lastCopied = ""
+}.
 
 main =
   seedHex = D.sha256 "routes-test-seed";
@@ -38,20 +57,62 @@ main =
   cat3 = mustOk "a3" (Log.applyRecord [pubHex] cat2 albRec);
   catGone = mustOk "a4" (Log.applyRecord [pubHex] cat3 tombRec);
 
-  pGallery = { route = App.parseRoute "/?sort=oldest&page=2&per_page=12", cat = cat3 };
-  pImage = { route = App.parseRoute "/i/sunset1", cat = cat3 };
-  pImageRev = { route = App.parseRoute "/i/sunset1/v/1", cat = cat3 };
-  pImageBadRev = { route = App.parseRoute "/i/sunset1/v/9", cat = cat3 };
-  pImageGone = { route = App.parseRoute "/i/sunset1", cat = catGone };
-  pMissing = { route = App.parseRoute "/i/nope", cat = cat3 };
-  pAlbum = { route = App.parseRoute "/a/trip1", cat = cat3 };
-  pTag = { route = App.parseRoute "/tag/sydney", cat = cat3 };
-  pHandle = { route = App.parseRoute "/@jason", cat = cat3 };
-  pBadHandle = { route = App.parseRoute "/@nobody", cat = cat3 };
+  pGallery = mkProj (App.parseRoute "/?sort=oldest&page=2&per_page=12") cat3 [pubHex] pubHex;
+  pImage = mkProj (App.parseRoute "/i/sunset1") cat3 [pubHex] pubHex;
+  pImageRev = mkProj (App.parseRoute "/i/sunset1/v/1") cat3 [pubHex] pubHex;
+  pImageBadRev = mkProj (App.parseRoute "/i/sunset1/v/9") cat3 [pubHex] pubHex;
+  pImageGone = mkProj (App.parseRoute "/i/sunset1") catGone [pubHex] pubHex;
+  pMissing = mkProj (App.parseRoute "/i/nope") cat3 [pubHex] pubHex;
+  pAlbum = mkProj (App.parseRoute "/a/trip1") cat3 [pubHex] pubHex;
+  pTag = mkProj (App.parseRoute "/tag/sydney") cat3 [pubHex] pubHex;
+  pHandle = mkProj (App.parseRoute "/@jason") cat3 [pubHex] pubHex;
+  pBadHandle = mkProj (App.parseRoute "/@nobody") cat3 [pubHex] pubHex;
 
-  galleryHtml = renderedHtml (App.viewTree { route = App.parseRoute "/", cat = cat3 });
+  galleryHtml = renderedHtml (App.viewTree (mkProj (App.parseRoute "/") cat3 [pubHex] pubHex));
   viewerHtml = renderedHtml (App.viewTree pImage);
   albumHtml = renderedHtml (App.viewTree pAlbum);
+
+  # Milestone 2: script generation for std/signkey + clipboard + uploader
+  scriptJs = App.pageScript Unit;
+
+  # Milestone 2: end-to-end browser session state machine (KeyFound -> UploadReady -> KeySigned -> Tombstone -> KeySigned)
+  tmpRoot = "build/test-m2-live-{Sys.timeUs Unit}";
+  m0 = App.initModel tmpRoot [pubHex] Log.emptyCatalogue;
+  (m1, _) = App.update (Live.Joined 1) m0;
+  (m2, cmdsKey) = App.update (Live.Msg 1 (App.KeyFound pubHex)) m1;
+
+  manifest = J.render (J.object [
+    ("ext", J.Text "png"),
+    ("full", J.object [("bytes", J.Integer 2048), ("hash", J.Text h), ("height", J.Integer 480), ("mime", J.Text "image/png"), ("width", J.Integer 640)]),
+    ("height", J.Integer 480),
+    ("mime", J.Text "image/png"),
+    ("name", J.Text "diagram.png"),
+    ("preview", J.Null),
+    ("thumb", J.object [("bytes", J.Integer 2048), ("hash", J.Text h), ("height", J.Integer 480), ("mime", J.Text "image/png"), ("width", J.Integer 640)]),
+    ("width", J.Integer 640)]);
+  (m3, cmdsSignPub) = App.update (Live.Msg 1 (App.UploadReady manifest)) m2;
+
+  # Extract the signkey message emitted by UploadReady and sign it as browser std/signkey does
+  pubMsgToSign = case cmdsSignPub of
+      Live.Emit _ "signkey" detail :: _ -> (case J.parse detail of Ok jv -> J.stringOr "" "message" jv | Err _ -> "")
+    | _ -> "";
+  browserPubSig = mustOk "sign pub" (Crypto.signHex seedHex (strcat "fpr-signkey/v1\n" pubMsgToSign));
+  (m4, cmdsNav) = App.update (Live.Msg 1 (App.KeySigned pubHex browserPubSig)) m3;
+  newId = case cmdsNav of
+      Live.Navigate _ url :: _ -> S.dropLeft 3 url
+    | _ -> "";
+  publishedOk = strlen newId > 0 and (case Log.getImage m4.cat newId of O.Some _ -> True | O.None -> False);
+
+  # Now request tombstone in browser and sign it via std/signkey
+  (m5, cmdsSignTomb) = App.update (Live.Msg 1 (App.RequestTombstone newId)) m4;
+  tombMsgToSign = case cmdsSignTomb of
+      Live.Emit _ "signkey" detail :: _ -> (case J.parse detail of Ok jv -> J.stringOr "" "message" jv | Err _ -> "")
+    | _ -> "";
+  browserTombSig = mustOk "sign tomb" (Crypto.signHex seedHex (strcat "fpr-signkey/v1\n" tombMsgToSign));
+  (m6, _) = App.update (Live.Msg 1 (App.KeySigned pubHex browserTombSig)) m5;
+  tombstonedOk = Log.isTombstoned m6.cat newId and App.pageStatus (App.project 1 m6) == 410;
+
+  _ = F.removeAll tmpRoot;
 
   Test.run [
     Test.equal "parseRoute parses sort/page/per_page" (App.GalleryRoute "oldest" 2 12) pGallery.route,
@@ -70,6 +131,10 @@ main =
     Test.equal "existing handle status is 200" 200 (App.pageStatus pHandle),
     Test.equal "missing handle status is 404" 404 (App.pageStatus pBadHandle),
     Test.that "image title includes image name" (S.contains "Harbour Sunset" (App.pageTitle pImage)),
-    Test.that "gallery HTML renders album card and link" (S.contains "Weekend Walk" galleryHtml and S.contains "/a/trip1" galleryHtml),
-    Test.that "viewer HTML renders Media.image and direct /f/ link" (S.contains "/o/{h}" viewerHtml and S.contains "/f/sunset1.png" viewerHtml),
-    Test.that "album HTML renders member image link" (S.contains "/i/sunset1" albumHtml)].
+    Test.that "gallery HTML renders album card, link, and upload dropzone" (S.contains "Weekend Walk" galleryHtml and S.contains "/a/trip1" galleryHtml and S.contains "data-upload-zone" galleryHtml),
+    Test.that "viewer HTML renders Media.image, copy-link attributes, and tombstone button" (S.contains "/o/{h}" viewerHtml and S.contains "/f/sunset1.png" viewerHtml and S.contains "data-copy-path" viewerHtml and S.contains "Delete (Tombstone)" viewerHtml),
+    Test.that "album HTML renders member image link" (S.contains "/i/sunset1" albumHtml),
+    Test.that "pageScript bundles livejs, std/signkey, clipboard, and uploader engines" (S.contains "SIGNKEY" scriptJs and S.contains "CLIP" scriptJs and S.contains "UPLOADER" scriptJs),
+    Test.that "KeyFound emits set_pubkey order to uploader" (case cmdsKey of Live.Emit _ "uploader" _ :: _ -> True | _ -> False),
+    Test.that "browser UploadReady -> KeySigned publishes image and navigates to /i/<id>" publishedOk,
+    Test.that "browser RequestTombstone -> KeySigned tombstones image and returns 410" tombstonedOk].

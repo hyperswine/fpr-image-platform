@@ -245,12 +245,15 @@ signRecord seedHex rec =
         Err why -> Err why
       | Ok sigHex -> Ok { v = recordVersion, payload = rec, sig = sigHex }.
 
+signkeyPrefix = "fpr-signkey/v1\n".
+
 verifyRecord : SignedRecord -> Result Unit String .
 verifyRecord sr =
   if sr.v != recordVersion then Err "unsupported record version: {sr.v}"
   else
     pub = pubkeyOf sr.payload;
-    if Crypto.verifyHex pub (signingMessage sr.payload) sr.sig then Ok Unit
+    msg = signingMessage sr.payload;
+    if Crypto.verifyHex pub msg sr.sig or Crypto.verifyHex pub (strcat signkeyPrefix msg) sr.sig then Ok Unit
     else Err "invalid Ed25519 signature for pubkey {S.left 12 pub}".
 
 encodeSignedRecord : SignedRecord -> String .
