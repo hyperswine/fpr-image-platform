@@ -58,9 +58,13 @@ async function test() {
     assert.equal((await (await request('/catalogue.json')).json()).records, 1);
     const probation = applicants[replies.findIndex(r => r.ok)];
     const account = probation.publicKey.export({ format: 'der', type: 'spki' }).subarray(-32).toString('hex');
+    // An eXIf chunk inserted after IHDR changes the signed input digest.
+    const chunk = Buffer.from('00000004655849664d4d002a19b1588a', 'hex');
+    const tagged = Buffer.concat([image.subarray(0, 33), chunk, image.subarray(33)]);
+    const taggedHash = crypto.createHash('sha256').update(tagged).digest('hex');
     const begin = await request('/upload/begin', {
       method: 'POST', headers: {'content-type': 'application/json'},
-      body: JSON.stringify({ pubkey: account, hashes: [hash] })
+      body: JSON.stringify({ pubkey: account, hashes: [hash, taggedHash] })
     });
     assert.equal(begin.status, 200);
     const { session, tier } = await begin.json();
@@ -71,6 +75,20 @@ async function test() {
     });
     assert.equal((await upload('')).status, 403);
     assert.equal((await request('/o/' + hash)).status, 404);
+    const normalize = (body, sign) => request('/upload/' + session + '/' + taggedHash, {
+      method: 'PUT', headers: {'x-upload-signature': sign, 'x-image-normalize': 'exif-v1'}, body
+    });
+    assert.equal((await normalize(tagged, '')).status, 403);
+    assert.equal((await normalize(image, signature)).status, 403);
+    assert.equal((await request('/o/' + hash)).status, 404);
+    for (let i = 0; i < 2; i++) {
+      const cleaned = await normalize(tagged, signature);
+      assert.equal(cleaned.status, 200);
+      const result = await cleaned.json();
+      assert.equal(result.hash, hash);
+      assert.equal(result.bytes, image.length);
+    }
+    assert.equal((await request('/o/' + taggedHash)).status, 404);
     for (let attempt = 0; attempt < 2; attempt++) {
       const response = await upload(signature);
       assert.equal(response.status, 200, await response.text());
@@ -101,6 +119,6 @@ async function test() {
   assert.deepEqual(fs.readFileSync(path.join(dir, 'restored/objects', hash.slice(0, 2), hash)), image);
   fs.unlinkSync(path.join(dir, 'restored/objects', hash.slice(0, 2), hash));
   run(binary, ['verify', '--root=restored', '--keys=operators'], false);
-  console.log('Startup, concurrent registration, signed probation upload, retry, retrieval and backup restore passed');
+  console.log('Startup, concurrent registration, signed probation upload, EXIF removal, retry, retrieval and backup restore passed');
 }
 test().finally(() => fs.rmSync(dir, {recursive: true, force: true}));

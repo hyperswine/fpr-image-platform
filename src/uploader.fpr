@@ -66,6 +66,14 @@ doM o x args = JS.Do (m o x args).
 bin op a b = JS.Binary op a b.
 
 jsTell u = JS.Define "tell" ["msg", "args"] [
+  JS.Const "local" (m (n "document") "querySelector" [t "[data-upload-progress]"]),
+  JS.If (bin JS.Equal (n "msg") (f (n "UPLOADER") "progress")) [
+    JS.If (n "local") [
+      JS.Assign (f (n "local") "hidden") (JS.Boolean False),
+      JS.Assign (f (m (n "local") "querySelector" [t "span"]) "textContent") (JS.Index (n "args") (JS.Number 0)),
+      JS.ReturnVoid] []] [],
+  JS.If (bin JS.And (n "local") (JS.Unary JS.Not (bin JS.Equal (n "msg") (f (n "UPLOADER") "sign")))) [
+    JS.Assign (f (n "local") "hidden") (JS.Boolean True)] [],
   doM (n "document") "dispatchEvent" [JS.New (n "CustomEvent") [t "live:send",
     JS.Object [("detail", JS.Object [("msg", n "msg"), ("arg", m (n "JSON") "stringify" [n "args"])])]]]].
 
@@ -205,6 +213,7 @@ jsUploadFiles u = JS.AsyncDefine "uploadFiles" ["fileList"] [
       JS.Do (call (n "tell") [f (n "UPLOADER") "sign", JS.Array [f (n "bJson") "session"]])]])),
     JS.If (JS.Unary JS.Not (n "signature")) [JS.Throw (JS.New (n "Error") [t "Upload signing refused"])] [],
     JS.Const "missing" (JS.New (n "Set") [bin JS.Or (f (n "bJson") "missing") (JS.Array [])]),
+    JS.Const "stored" (JS.New (n "Map") Nil),
     JS.Const "seen" (JS.New (n "Set") []),
 
     JS.ForOf "b" (n "allBlobs") [
@@ -215,10 +224,19 @@ jsUploadFiles u = JS.AsyncDefine "uploadFiles" ["fileList"] [
           bin JS.Add (t "/upload/") (bin JS.Add (f (n "bJson") "session") (bin JS.Add (t "/") (f (n "b") "hash"))),
           JS.Object [
             ("method", t "PUT"),
-            ("headers", JS.Object [("content-type", f (n "b") "mime"), ("x-upload-signature", n "signature")]),
+            ("headers", JS.Object [("content-type", f (n "b") "mime"), ("x-upload-signature", n "signature"), ("x-image-normalize", t "exif-v1")]),
             ("body", f (n "b") "buf")]])),
         JS.If (JS.Unary JS.Not (f (n "pResp") "ok")) [
-          JS.Throw (JS.New (n "Error") [aw (m (n "pResp") "text" [])])] []] []],
+          JS.Throw (JS.New (n "Error") [aw (m (n "pResp") "text" [])])] [],
+        doM (n "stored") "set" [f (n "b") "hash", aw (m (n "pResp") "json" [])]] []],
+
+    # One uploaded digest may be shared across files and thumbnail sizes.
+    JS.ForOf "manifest" (n "manifests") [
+      JS.ForOf "slot" (JS.Array [t "full", t "thumb", t "preview"]) [
+        JS.Const "variant" (JS.Index (n "manifest") (n "slot")),
+        JS.If (bin JS.And (n "variant") (m (n "stored") "has" [f (n "variant") "hash"])) [
+          JS.Const "actual" (m (n "stored") "get" [f (n "variant") "hash"]),
+          JS.Assign (JS.Index (n "manifest") (n "slot")) (call (n "metaOf") [n "actual"])] []]],
 
     JS.Const "out" (JS.Choose (bin JS.Equal (f (n "manifests") "length") (JS.Number 1))
       (JS.Index (n "manifests") (JS.Number 0))

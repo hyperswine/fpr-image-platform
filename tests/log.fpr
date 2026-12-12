@@ -92,9 +92,9 @@ main =
   catP1 = mustOk "apply reg2" (Log.applyRecord [pub1] catBefore reg2);
   tierProb = Log.trustTier [pub1] catP1 pub2;
 
-  # Probation user cannot publish public image
+  # Probation users choose visibility within their quotas
   probPub = mustOk "prob pub" (Log.signRecord seed2Hex (Log.RecPublish {
-    id = "p-pub", rev = 1, prev = "", pubkey = pub2, title = "Too Early",
+    id = "p-pub", rev = 1, prev = "", pubkey = pub2, title = "Public OK",
     description = "", tags = Nil, visibility = "public",
     mime = "image/png", ext = "png", width = 400, height = 300, hasAlpha = False,
     thumb = v1, preview = O.None, full = v1, ts = 242 }));
@@ -114,7 +114,7 @@ main =
     tags = Nil, visibility = "public", cover = "p-unl", items = ["p-unl"], ts = 244 }));
   badAlbRefused = isErr (Log.applyRecord [pub1] catP2 badAlb);
 
-  # Operator promotes pub2 to Trusted -> public publish now succeeds
+  # Operator promotes pub2 to Trusted
   grantRec = mustOk "grant" (Log.signRecord seed1Hex (Log.RecGrant {
     pubkey = pub2, role = "trusted", grantedBy = pub1, note = "verified", ts = 245 }));
   catP3 = mustOk "apply grant" (Log.applyRecord [pub1] catP2 grantRec);
@@ -162,7 +162,10 @@ main =
     Test.that "tampered record signature is rejected" (isErr tamperedRes),
     Test.that "browser std/signkey-prefixed Ed25519 record verifies" (not (isErr browserVerifyRes)),
     Test.equal "new registered user starts in probation tier" "probation" tierProb,
-    Test.that "probation user cannot publish public image" probPubRefused,
+    Test.that "probation user can publish public image" (not probPubRefused),
+    Test.that "album metadata costs no image slots" (not (isErr (Log.checkPublishTrust [pub1] catP2 pub2 0 0))),
+    Test.that "probation count limit applies" (isErr (Log.checkPublishTrust [pub1] catP2 pub2 20 0)),
+    Test.that "probation byte limit applies" (isErr (Log.checkPublishTrust [pub1] catP2 pub2 0 Log.probationMaxBytes)),
     Test.that "public album cannot reference unlisted image" badAlbRefused,
     Test.equal "operator Grant promotes user to trusted tier" "trusted" tierTrusted,
     Test.that "trusted user can publish public image" trustedPubOk,

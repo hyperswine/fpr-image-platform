@@ -173,7 +173,7 @@ serveCommand opts operands =
     | (Ok port, Ok operators, Ok _) ->
         if operators == Nil then PR.fail 2 "ip serve requires --keys=FILE with at least one operator"
         else if port > 65535 then PR.fail 2 "--port must be at most 65535"
-        else case App.serve root host port operators (fn p -> Unit) of
+        else case App.serveGallery root host port operators (fn p -> Unit) of
           Err why -> PR.fail 1 "ip serve: {why}"
         | Ok _ -> Unit.
 

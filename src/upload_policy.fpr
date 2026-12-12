@@ -1,6 +1,7 @@
 # A signed batch authorizes only its listed SHA-256 digests for ten minutes.
 # Every write checks the current catalogue, including revocations. A retry
 # of the same bytes consumes no extra storage.
+D = use "std/digest".
 Log = use "log".
 Store = use "store".
 Crypto = use "crypto".
@@ -48,7 +49,9 @@ reserve root cat pub hash bytes =
         Err "probation storage quota exceeded"
       else F.writeDurable path (strJoin "\n" (L.unique (hash :: pending))).
 
-storeAuthorized cfg batch signature hash body =
+# The signature covers incoming bytes. Only the validated derivative is stored
+# and charged. The browser signs the returned digest in its publication record.
+storeAuthorized cfg batch signature hash body cleaned =
   if not (Store.validHash hash) then Err "invalid image hash" else
   Log.withWriter cfg.root (fn _ ->
     case Log.loadCatalogue cfg.operators cfg.root of
@@ -56,7 +59,9 @@ storeAuthorized cfg batch signature hash body =
     | Ok cat -> (case authorize cfg.operators cat (Clock.now Unit) batch signature hash of
         Err why -> Err why
       | Ok pub ->
-          allowance = if Log.trustTier cfg.operators cat pub == "probation" then reserve cfg.root cat pub hash (strlen body) else Ok Unit;
+          if D.sha256 body != hash then Err "upload digest mismatch" else
+          storedHash = if strlen body == strlen cleaned and body == cleaned then hash else D.sha256 cleaned;
+          allowance = if Log.trustTier cfg.operators cat pub == "probation" then reserve cfg.root cat pub storedHash (strlen cleaned) else Ok Unit;
           case allowance of
             Err why -> Err why
-          | Ok _ -> Store.putBytes (Store.Store cfg.root) (O.Some hash) body)).
+          | Ok _ -> Store.commitBytes (Store.Store cfg.root) storedHash cleaned)).

@@ -1,0 +1,70 @@
+# Normalize browser-rendered variants without re-encoding pixels. Canvas has
+# already applied orientation. Never use this to bypass strict store validation.
+Img = use "image_header".
+L = use "std/list".
+S = use "std/string".
+
+prepare : String -> Result String String .
+prepare b =
+  n = strlen b;
+  if n > Img.maxBytes then Err "image exceeds 25 MiB"
+  else if Img.isJpegMagic b then jpeg b 2 0 Nil 2048
+  else if Img.isPngMagic b then chunks b False 8 Nil 4096
+  else if Img.isWebpMagic b then
+    if Img.u32le b 4 + 8 != n then Err "webp: invalid RIFF length"
+    else chunks b True 12 Nil 256
+  else Err "unsupported image format".
+
+# Keep contiguous ranges through the next APP1/Exif header. Lengths include
+# the two length bytes. Leave the entropy-coded stream byte-for-byte intact.
+jpeg : String -> Int -> Int -> List String -> (fuel : Int | measure fuel) -> Result String String .
+jpeg b pos start kept fuel =
+  n = strlen b;
+  if fuel <= 0 then Err "jpeg: too many markers"
+  else if pos + 2 > n or charAt b pos != 255 then Err "jpeg: invalid marker stream"
+  else
+    m = Img.skipFF b n (pos + 1) 64;
+    if m >= n then Err "jpeg: truncated marker"
+    else
+      marker = charAt b m;
+      if marker == 217 or marker == 218 then
+        if marker == 218 and (m + 3 > n or Img.u16be b (m + 1) < 2 or m + 1 + Img.u16be b (m + 1) > n) then Err "jpeg: truncated scan"
+        else if S.contains "Exif\0\0" (substr b m (n - m)) then Err "jpeg: unexpected metadata after frame header"
+        else if start == 0 then Ok b
+        else Ok (strJoin "" (L.reverse (substr b start (n - start) :: kept)))
+      else if marker == 1 or (marker >= 208 and marker <= 215) then jpeg b (m + 1) start kept (fuel - 1)
+      else if m + 3 > n then Err "jpeg: truncated segment"
+      else
+        len = Img.u16be b (m + 1);
+        endPos = m + 1 + len;
+        if len < 2 or endPos > n then Err "jpeg: invalid segment length"
+        else if marker == 225 and len >= 8 and substr b (m + 3) 6 == "Exif\0\0" then
+          jpeg b endPos endPos (substr b start (pos - start) :: kept) (fuel - 1)
+        else jpeg b endPos start kept (fuel - 1).
+
+little32 n = strJoin "" (L.map chr [n % 256, (n / 256) % 256, (n / 65536) % 256, (n / 16777216) % 256]).
+
+# PNG includes a CRC per chunk. RIFF uses even padding and a container length.
+chunks : String -> Bool -> Int -> List String -> (fuel : Int | measure fuel) -> Result String String .
+chunks b webp pos kept fuel =
+  n = strlen b;
+  if pos == n then
+    payload = strJoin "" (L.reverse kept);
+    if webp then Ok (strJoin "" ["RIFF", little32 (strlen payload + 4), "WEBP", payload])
+    else Ok (substr b 0 8 + payload)
+  else if fuel <= 0 then Err "too many image chunks"
+  else if pos + 8 > n then Err "invalid image chunk header"
+  else
+    tag = substr b (if webp then pos else pos + 4) 4;
+    len = if webp then Img.u32le b (pos + 4) else Img.u32be b pos;
+    size = if webp then 8 + len + len % 2 else 12 + len;
+    next = pos + size;
+    if len < 0 or next > n then Err "image chunk exceeds container"
+    else if not webp and pos == 8 and tag != "IHDR" then Err "png: missing IHDR"
+    else if not webp and tag == "IEND" and next != n then Err "png: trailing data"
+    else if tag == (if webp then "EXIF" else "eXIf") then chunks b webp next kept (fuel - 1)
+    else
+      part = if webp and tag == "VP8X" and len >= 10 then
+          strJoin "" [substr b pos 8, chr (band (charAt b (pos + 8)) 247), substr b (pos + 9) (size - 9)]
+        else substr b pos size;
+      chunks b webp next (part :: kept) (fuel - 1).

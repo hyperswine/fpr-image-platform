@@ -1,4 +1,5 @@
 # tests/image_header.fpr -- strict PNG/JPEG/WebP header validation and EXIF rejection tests.
+Upload = use "../src/upload_image".
 Img = use "../src/image_header".
 Test = use "std/test".
 S = use "std/string".
@@ -87,7 +88,20 @@ main =
   badMagic = Img.validate "not an image at all";
   truncPng = Img.validate (substr validPng 0 16);
 
+  xmp = strJoin "" [b [255, 225], u16be 5, "XMP"];
+  oddExif = strJoin "" ["EXIF", u32le 3, "odd", chr 0];
   Test.run [
+    Test.equal "PNG removes complete EXIF chunks" (Ok (makePng 100 100 2 "")) (Upload.prepare exifPng),
+    Test.equal "clean PNG unchanged" (Ok validPng) (Upload.prepare validPng),
+    Test.equal "JPEG removes repeated EXIF but preserves other segments"
+      (Ok (makeJpeg 640 480 xmp)) (Upload.prepare (makeJpeg 640 480 (exifSeg + xmp + exifSeg))),
+    Test.equal "clean JPEG unchanged" (Ok validJpeg) (Upload.prepare validJpeg),
+    Test.equal "WebP clears EXIF flag and removes padding, preserving alpha"
+      (Ok (makeWebpVp8X 800 600 16 "")) (Upload.prepare (makeWebpVp8X 800 600 24 oddExif)),
+    Test.equal "clean WebP unchanged" (Ok validWebp) (Upload.prepare validWebp),
+    Test.that "reject JPEG overrun" (isErr (Upload.prepare (b [255,216,255,225,255,255]))),
+    Test.that "reject PNG overrun" (isErr (Upload.prepare (substr exifPng 0 41))),
+    Test.that "reject WebP overrun" (isErr (Upload.prepare (makeWebpVp8X 20 20 8 ("EXIF" + u32le 99)))) ,
     Test.equal "valid PNG parsed with dimensions and alpha"
       (Ok { format = "png", mime = "image/png", ext = "png", width = 1920, height = 1080, bytes = strlen validPng, hasAlpha = True })
       pngRes,

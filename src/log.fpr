@@ -176,7 +176,7 @@ logPath root = P.join root "control.log".
 # Trust tiers:
 #   "operator"  -- in operators allowlist (or open dev mode when operators == Nil)
 #   "trusted"   -- promoted via signed RecGrant role="trusted"
-#   "probation" -- registered handle without trusted grant (unlisted-only + quota)
+#   "probation" -- registered handle without trusted grant (public or unlisted, subject to quota)
 #   "revoked"   -- explicitly revoked via RecGrant role="revoked"
 #   "anonymous" -- unregistered key
 trustTier : List String -> Catalogue -> String -> String .
@@ -454,17 +454,16 @@ decodeSignedRecord line =
 
 # ---- applying records to Catalogue -------------------------------------------
 
-checkPublishTrust : List String -> Catalogue -> String -> String -> Int -> Result Unit String .
-checkPublishTrust operators cat pub vis addedBytes =
+# Albums group existing objects. They never consume another image slot.
+checkPublishTrust : List String -> Catalogue -> String -> Int -> Int -> Result Unit String .
+checkPublishTrust operators cat pub addedImages addedBytes =
   tier = trustTier operators cat pub;
   if tier == "operator" or tier == "trusted" then Ok Unit
   else if tier == "probation" then
-    if vis != "unlisted" then Err "probation accounts may only publish unlisted images until granted trusted status"
-    else
-      (cnt, usedBytes) = probationUsage cat pub;
-      if cnt + 1 > probationMaxImages then Err "probation quota exceeded (max {probationMaxImages} images)"
-      else if usedBytes + addedBytes > probationMaxBytes then Err "probation storage quota exceeded (max 100 MiB)"
-      else Ok Unit
+    (cnt, usedBytes) = probationUsage cat pub;
+    if cnt + addedImages > probationMaxImages then Err "probation quota exceeded (max {probationMaxImages} images)"
+    else if usedBytes + addedBytes > probationMaxBytes then Err "probation storage quota exceeded (max 100 MiB)"
+    else Ok Unit
   else if tier == "revoked" then Err "account upload privileges have been revoked"
   else Err "key must be registered or allowlisted before publishing".
 
@@ -500,7 +499,7 @@ applyRecord operators cat sr =
             Err "image id {img.id} already exists"
           else
             pvBytes = case img.preview of O.Some pv -> pv.bytes | O.None -> 0;
-            (case checkPublishTrust operators cat img.pubkey img.visibility (img.full.bytes + img.thumb.bytes + pvBytes) of
+            (case checkPublishTrust operators cat img.pubkey 1 (img.full.bytes + img.thumb.bytes + pvBytes) of
               Err why -> Err why
             | Ok _ ->
                 entry = { id = img.id, latest = img, revisions = [img] };
@@ -520,7 +519,7 @@ applyRecord operators cat sr =
       | RecPublishAlbum alb ->
           if M.member alb.id cat.tombstones then Err "album {alb.id} is tombstoned"
           else if publicAlbumHasUnlisted cat alb then Err "public album cannot reference unlisted images"
-          else (case checkPublishTrust operators cat alb.pubkey alb.visibility 0 of
+          else (case checkPublishTrust operators cat alb.pubkey 0 0 of
             Err why -> Err why
           | Ok _ -> (case M.get alb.id cat.albums of
               O.Some existing ->
@@ -556,16 +555,40 @@ loadCatalogue operators root =
     Err why -> Err "read control log: {why}"
   | Ok text ->
       lines = L.filter (fn l -> strlen (S.trim l) > 0) (S.split "\n" text);
-      replayLines operators emptyCatalogue lines 1.
+      policy = P.join root "public-listings.sha256";
+      case (if F.exists policy then F.readText policy else Ok "") of
+        Err why -> Err "read public listings: {why}"
+      | Ok content ->
+          listings = L.filter (fn h -> h != "") (S.split "\n" content);
+          if not (L.all Store.validHash listings) then Err "invalid public listing digest"
+          else replayLines operators listings emptyCatalogue lines 1.
 
-replayLines : List String -> Catalogue -> (lines : List String | measure lines) -> Int -> Result Catalogue String .
-replayLines operators cat lines lineNo = case lines of
+# A local site listing is independent of the author's signature. Pin the exact
+# signed line, never an account or an ID. Only project verified first uploads.
+# Revisions and later album updates replace the effective visibility normally.
+siteListing : Catalogue -> RecordKind -> Catalogue .
+siteListing cat rec = case rec of
+    RecPublish r -> (case M.get r.id cat.images of
+        O.None -> cat
+      | O.Some entry ->
+          listed = { entry | latest = { r | visibility = "public" } };
+          { cat | images = M.insert r.id listed cat.images })
+  | RecPublishAlbum a ->
+      listed = { a | visibility = "public" };
+      if publicAlbumHasUnlisted cat listed or not (L.all (fn id -> M.member id cat.images) a.items) then cat
+      else { cat | albums = M.insert a.id listed cat.albums }
+  | _ -> cat.
+
+replayLines : List String -> List String -> Catalogue -> (lines : List String | measure lines) -> Int -> Result Catalogue String .
+replayLines operators listings cat lines lineNo = case lines of
     Nil -> Ok cat
   | line :: rest -> (case decodeSignedRecord line of
         Err why -> Err "control.log:{lineNo}: {why}"
       | Ok sr -> (case applyRecord operators cat sr of
             Err why -> Err "control.log:{lineNo}: {why}"
-          | Ok cat2 -> replayLines operators cat2 rest (lineNo + 1))).
+          | Ok cat2 ->
+              effective = if listings != Nil and L.member (D.sha256 line) listings then siteListing cat2 sr.payload else cat2;
+              replayLines operators listings effective rest (lineNo + 1))).
 
 # All writers, including CLI processes, compete for one exclusive file.
 # Fail closed after a crash. Remove .writer only after stopping all writers.
@@ -586,15 +609,27 @@ withWriter root action =
 acceptSubmission operators cat sr = case sr.payload of
     RecRevise img ->
       if not (canUploadKey operators cat img.pubkey) then Err "account cannot revise images"
-      else if trustTier operators cat img.pubkey == "probation" and img.visibility != "unlisted" then Err "probation revisions must be unlisted"
+      else if trustTier operators cat img.pubkey == "probation" then
+        (case applyRecord operators cat sr of
+            Err why -> Err why
+          | Ok next -> (case checkPublishTrust operators next img.pubkey 0 0 of
+              Err why -> Err why
+            | Ok _ -> Ok next))
       else applyRecord operators cat sr
   | _ -> applyRecord operators cat sr.
 
 appendRecord : List String -> String -> SignedRecord -> Result Catalogue String .
-appendRecord operators root sr = withWriter root (fn _ ->
+appendRecord operators root sr = appendRecords operators root [sr].
+
+# Collect every signature before taking the writer lock. An interrupted signing
+# session or rejected album must not leave individual images publicly listed.
+appendRecords : List String -> String -> List SignedRecord -> Result Catalogue String .
+appendRecords operators root records = withWriter root (fn _ ->
   case loadCatalogue operators root of
     Err why -> Err why
-  | Ok cat -> (case acceptSubmission operators cat sr of
+  | Ok cat -> (case L.fold (fn state sr -> case state of
+        Err why -> Err why
+      | Ok current -> acceptSubmission operators current sr) (Ok cat) records of
       Err why -> Err why
     | Ok next ->
         path = logPath root;
@@ -603,7 +638,7 @@ appendRecord operators root sr = withWriter root (fn _ ->
           Err why -> Err why
         | Ok text ->
             separator = if text == "" or S.endsWith "\n" text then "" else "\n";
-            case F.writeDurable path (text + separator + encodeSignedRecord sr + "\n") of
+            case F.writeDurable path (text + separator + strJoin "\n" (L.map encodeSignedRecord records) + "\n") of
               Err why -> Err "persist control log: {why}"
             | Ok _ -> Ok next)).
 
@@ -675,6 +710,18 @@ compareFeed sort seed a b =
 
 sortFeed : String -> String -> List FeedItem -> List FeedItem .
 sortFeed sort seed items = L.sortWith (compareFeed sort seed) items.
+
+# Only for a session that has proved possession of the owner's signing key.
+# Group by the owner's unlisted albums so removing an album reveals its images.
+unlistedUploads : Catalogue -> String -> List FeedItem .
+unlistedUploads cat pub =
+  albums = L.filter (fn a -> a.pubkey == pub and a.visibility == "unlisted") (M.values cat.albums);
+  members = L.fold (fn m a ->
+    L.fold (fn acc id -> M.insert id True acc) m a.items) (M.empty S.compare) albums;
+  images = L.filterMap (fn e ->
+    if e.latest.pubkey == pub and e.latest.visibility == "unlisted" and not (M.member e.id members)
+    then O.Some (FeedImage e) else O.None) (M.values cat.images);
+  sortFeed "latest" "0" (L.append images (L.map FeedAlbum albums)).
 
 publicFeedSorted : Catalogue -> String -> String -> List FeedItem .
 publicFeedSorted cat sort seed =

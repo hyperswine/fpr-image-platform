@@ -12,6 +12,7 @@
 #   /@<handle>            uploader profile gallery
 
 Log = use "log".
+Crypto = use "crypto".
 Ocr = use "ocr".
 Search = use "search".
 Store = use "store".
@@ -19,6 +20,7 @@ Handlers = use "http_handlers".
 Clip = use "clipboard".
 Up = use "uploader".
 Policy = use "upload_policy".
+Loading = use "loading".
 Viewer = use "viewer".
 Keys = use "std/signkey".
 Live = use "std/live".
@@ -168,6 +170,7 @@ Msg = Type (
   | KeyFound String
   | KeySigned String String
   | KeyFailed String
+  | ShowUploads
   | CreateKey
   | SaveKey
   | ForgetKey
@@ -179,6 +182,7 @@ Msg = Type (
   | ToggleVisibility
   | Copied String
   | CopyFailed String
+  | PublishAlbum String
   | RequestTombstone String String
   | Noop
 ).
@@ -186,14 +190,17 @@ Msg = Type (
 # Queue of records waiting to be signed sequentially by std/signkey (1 for single image/tombstone/register, N+1 for batch album).
 PendingSign = Type (
     NoPending
+  | PendingLibrary String
   | PendingUpload String
-  | PendingQueue (List Log.RecordKind) String
+  | PendingQueue (List Log.RecordKind) String (List Log.SignedRecord)
 ).
 
 Session = Record {
   sid : Int,
   route : Route,
+  screenUrl : String,
   pubkey : String,
+  libraryOpen : Bool,
   keyError : String,
   uploadStatus : String,
   uploadError : String,
@@ -212,10 +219,12 @@ Model = Record {
 
 Proj = Record {
   route : Route,
+  screenUrl : String,
   cat : Log.Catalogue,
   ocr : Ocr.OcrIndex,
   operators : List String,
   pubkey : String,
+  libraryOpen : Bool,
   keyError : String,
   uploadStatus : String,
   uploadError : String,
@@ -238,8 +247,10 @@ sessionSid s = s.sid.
 defaultSession : Int -> Session .
 defaultSession sid = {
   sid = sid,
+  screenUrl = "/",
   route = GalleryRoute "latest" 1 defaultPerPage "1",
   pubkey = "",
+  libraryOpen = False,
   keyError = "",
   uploadStatus = "",
   uploadError = "",
@@ -376,7 +387,7 @@ updateMsg sid s msg model = case msg of
     RouteTo url ->
       cat2 = case Log.loadCatalogue model.operators model.root of Ok c -> c | Err _ -> model.cat;
       ocr2 = Ocr.loadIndex model.root;
-      s2 = { s | route = parseRoute url, lastCopied = "", uploadError = "" };
+      s2 = { s | route = parseRoute url, screenUrl = url, lastCopied = "", uploadError = "" };
       (putSess s2 { model | cat = cat2, ocr = ocr2 }, Nil)
   | Reload ->
       cat2 = case Log.loadCatalogue model.operators model.root of Ok c -> c | Err _ -> model.cat;
@@ -385,13 +396,19 @@ updateMsg sid s msg model = case msg of
   | RunSearch rawQ ->
       q = S.trim rawQ;
       target = if strlen q == 0 then "/" else "/search?q={Enc.url q}&sort=latest&page=1&per_page={defaultPerPage}";
-      s2 = { s | route = parseRoute target, lastCopied = "" };
+      s2 = { s | route = parseRoute target, screenUrl = target, lastCopied = "" };
       (putSess s2 model, [Live.Navigate sid target])
   | KeyFound pub ->
-      tier = Log.trustTier model.operators model.cat pub;
-      vis = if tier == "probation" then "unlisted" else s.uploadVisibility;
-      s2 = { s | pubkey = pub, keyError = "", uploadVisibility = vis };
+      s2 = { s | libraryOpen = False, pending = NoPending, pubkey = pub, keyError = "" };
       (putSess s2 model, [Live.Emit sid "uploader" (Up.order (Up.SetPubkey pub))])
+  | ShowUploads ->
+      if strlen s.pubkey != 64 or s.pending != NoPending then (model, Nil)
+      else (case Crypto.generateSeed Unit of
+          Err _ -> (putSess { s | keyError = "Could not start verification. Try again." } model, Nil)
+        | Ok randomBytes ->
+            challenge = "ip/my-uploads/v1\n{s.pubkey}\n{D.sha256 randomBytes}";
+            waiting = { s | pending = PendingLibrary challenge, keyError = "" };
+            (putSess waiting model, [Live.Emit sid "signkey" (Keys.order (Keys.Sign challenge))]))
   | KeyFailed why ->
       s2 = { s | keyError = why, uploadStatus = "", pending = NoPending };
       (putSess s2 model, Nil)
@@ -400,7 +417,7 @@ updateMsg sid s msg model = case msg of
   | SaveKey ->
       (model, [Live.Emit sid "signkey" (Keys.order (Keys.Save "image.cswine.cloud" "image-platform-key.json"))])
   | ForgetKey ->
-      (putSess { s | keyError = "", pending = NoPending } model, [Live.Emit sid "signkey" (Keys.order Keys.Forget)])
+      (putSess { s | libraryOpen = False, keyError = "", pending = NoPending } model, [Live.Emit sid "signkey" (Keys.order Keys.Forget)])
   | RequestRegister rawHandle ->
       handle = S.toLower (S.trim rawHandle);
       if strlen s.pubkey != 64 then
@@ -409,12 +426,10 @@ updateMsg sid s msg model = case msg of
         (putSess { s | keyError = "Handle must be 3-24 lowercase letters, digits, or hyphens." } model, Nil)
       else
         rec = Log.RecRegister { handle = handle, pubkey = s.pubkey, bio = "", ts = C.now Unit };
-        s2 = { s | keyError = "", uploadStatus = "Signing registration for @{handle}…", pending = PendingQueue [rec] "" };
+        s2 = { s | keyError = "", uploadStatus = "Signing registration for @{handle}…", pending = PendingQueue [rec] "" Nil };
         (putSess s2 model, [Live.Emit sid "signkey" (Keys.order (Keys.Sign (Log.signingMessage rec)))])
   | ToggleVisibility ->
-      tier = Log.trustTier model.operators model.cat s.pubkey;
-      nextVis = if tier == "probation" then "unlisted"
-        else if s.uploadVisibility == "public" then "unlisted" else "public";
+      nextVis = if s.uploadVisibility == "public" then "unlisted" else "public";
       (putSess { s | uploadVisibility = nextVis } model, Nil)
   | UploadProgress status ->
       (putSess { s | uploadStatus = status, uploadError = "" } model, Nil)
@@ -429,15 +444,31 @@ updateMsg sid s msg model = case msg of
       if not (Log.canUploadKey model.operators model.cat s.pubkey) then
         (putSess { s | uploadStatus = "", uploadError = "Register a handle first (or use an allowlisted operator key) to upload." } model, Nil)
       else
-        tier = Log.trustTier model.operators model.cat s.pubkey;
-        effVis = if tier == "probation" then "unlisted" else s.uploadVisibility;
-        (case buildPublishQueue s.pubkey effVis sid manifestJson of
+        (case buildPublishQueue s.pubkey s.uploadVisibility sid manifestJson of
           Err why -> (putSess { s | uploadStatus = "", uploadError = why } model, Nil)
         | Ok (recs, destUrl) -> (case recs of
             Nil -> (putSess { s | uploadStatus = "", uploadError = "nothing to sign" } model, Nil)
           | first :: _ ->
-              s2 = { s | uploadStatus = "Signing {L.length recs} record(s)…", uploadError = "", pending = PendingQueue recs destUrl };
+              s2 = { s | uploadStatus = "Signing {L.length recs} record(s)…", uploadError = "", pending = PendingQueue recs destUrl Nil };
               (putSess s2 model, [Live.Emit sid "signkey" (Keys.order (Keys.Sign (Log.signingMessage first)))])))
+  | PublishAlbum id ->
+      if s.pending != NoPending or s.route != AlbumRoute id then (model, Nil)
+      else (case Log.getAlbum model.cat id of
+          O.None -> (model, Nil)
+        | O.Some alb ->
+            members = L.filterMap (Log.getImage model.cat) alb.items;
+            if not (canPublishAlbum s.pubkey alb members) then (model, Nil)
+            else
+              ts = C.now Unit;
+              changes = L.filterMap (fn entry ->
+                r = entry.latest;
+                if r.visibility == "public" then O.None
+                else O.Some (Log.RecRevise { r | visibility = "public", prev = r.full.hash, rev = r.rev + 1, ts = ts })) members;
+              publish = Log.RecPublishAlbum { alb | visibility = "public", ts = ts };
+              queue = L.append changes [publish];
+              first = O.withDefault publish (L.head queue);
+              s2 = { s | pending = PendingQueue queue "/" Nil, uploadStatus = "Publishing album…", uploadError = "", keyError = "" };
+              (putSess s2 model, [Live.Emit sid "signkey" (Keys.order (Keys.Sign (Log.signingMessage first)))]))
   | RequestTombstone kind targetId ->
       if strlen s.pubkey != 64 then
         (putSess { s | keyError = "Create or import an Ed25519 key to delete items." } model, Nil)
@@ -448,7 +479,7 @@ updateMsg sid s msg model = case msg of
           pubkey = s.pubkey,
           reason = "deleted in browser",
           ts = C.now Unit };
-        s2 = { s | keyError = "", pending = PendingQueue [rec] "" };
+        s2 = { s | keyError = "", pending = PendingQueue [rec] "" Nil };
         (putSess s2 model, [Live.Emit sid "signkey" (Keys.order (Keys.Sign (Log.signingMessage rec)))])
   | KeySigned pub sig ->
       handleSigned sid s pub sig model
@@ -461,37 +492,44 @@ updateMsg sid s msg model = case msg of
 handleSigned : Int -> Session -> String -> String -> Model -> (Model, List (Live.Cmd Msg)) .
 handleSigned sid s pub sig model = case s.pending of
     NoPending -> (model, Nil)
+  | PendingLibrary challenge ->
+      verified = pub == s.pubkey and Crypto.verifyHex pub (strcat Log.signkeyPrefix challenge) sig;
+      why = if verified then "" else "Could not verify ownership. Try again with the key used to upload.";
+      (putSess { s | pending = NoPending, libraryOpen = verified, keyError = why } model, Nil)
   | PendingUpload batch ->
       (putSess { s | pending = NoPending } model, [Live.Emit sid "uploader" (Up.order (Up.Signed batch sig))])
-  | PendingQueue Nil _ -> (putSess { s | pending = NoPending } model, Nil)
-  | PendingQueue (rec :: rest) destUrl ->
+  | PendingQueue Nil _ _ -> (putSess { s | pending = NoPending } model, Nil)
+  | PendingQueue (rec :: rest) destUrl signed ->
       sr = { v = Log.recordVersion, payload = rec, sig = sig };
-      (case Log.appendRecord model.operators model.root sr of
-        Err why ->
-          (putSess { s | uploadStatus = "", uploadError = "Commit refused: {why}", keyError = why, pending = NoPending } model, Nil)
-      | Ok cat2 -> (case rest of
-          nextRec :: _ ->
-            s2 = { s | uploadStatus = "Signing remaining {L.length rest} record(s)…", pending = PendingQueue rest destUrl };
-            (putSess s2 { model | cat = cat2 }, [Live.Emit sid "signkey" (Keys.order (Keys.Sign (Log.signingMessage nextRec)))])
-        | Nil ->
-            tier = Log.trustTier model.operators cat2 s.pubkey;
-            vis = if tier == "probation" then "unlisted" else s.uploadVisibility;
+      case rest of
+        nextRec :: _ ->
+          s2 = { s | uploadStatus = "Signing remaining {L.length rest} record(s)…", pending = PendingQueue rest destUrl (sr :: signed) };
+          (putSess s2 model, [Live.Emit sid "signkey" (Keys.order (Keys.Sign (Log.signingMessage nextRec)))])
+      | Nil -> (case Log.appendRecords model.operators model.root (L.reverse (sr :: signed)) of
+          Err why ->
+            (putSess { s | uploadStatus = "", uploadError = "Commit refused: {why}", keyError = why, pending = NoPending } model, Nil)
+        | Ok cat2 ->
+            done = { s | uploadStatus = "", uploadError = "", keyError = "", pending = NoPending };
             if strlen destUrl > 0 then
-              s2 = { s | route = parseRoute destUrl, uploadStatus = "", uploadError = "", keyError = "", lastCopied = "", uploadVisibility = vis, pending = NoPending };
-              (putSess s2 { model | cat = cat2 }, [Live.Navigate sid destUrl])
-            else
-              s2 = { s | uploadStatus = "", uploadError = "", keyError = "", uploadVisibility = vis, pending = NoPending };
-              (putSess s2 { model | cat = cat2 }, Nil))).
+              (putSess { done | route = parseRoute destUrl, screenUrl = destUrl, lastCopied = "" } { model | cat = cat2 }, [Live.Navigate sid destUrl])
+            else (putSess done { model | cat = cat2 }, Nil)).
+
+canPublishAlbum : String -> Log.AlbumEntry -> List Log.ImageEntry -> Bool .
+canPublishAlbum pub alb members =
+  alb.visibility == "unlisted" and pub == alb.pubkey and L.length members == L.length alb.items
+    and L.all (fn e -> e.latest.pubkey == pub) members.
 
 project : Int -> Model -> Proj .
 project sid model =
   s = Live.sessionGet sessionSid defaultSession sid model.sessions;
   {
     route = s.route,
+    screenUrl = s.screenUrl,
     cat = model.cat,
     ocr = model.ocr,
     operators = model.operators,
     pubkey = s.pubkey,
+    libraryOpen = s.libraryOpen,
     keyError = s.keyError,
     uploadStatus = s.uploadStatus,
     uploadError = s.uploadError,
@@ -540,7 +578,7 @@ pageTitle p = case p.route of
 viewTree : Proj -> G.Node .
 viewTree p =
   initQ = case p.route of SearchRoute q _ _ _ _ -> q | _ -> "";
-  UI.pageWith UI.night { UI.stack | gap = 4, pad = 4 } (G.locals @Client { q = initQ, regHandle = "" }) [
+  UI.pageWith UI.night { UI.stack | gap = 4, pad = 4 } (G.Att "data-screen" p.screenUrl :: G.locals @Client { q = initQ, regHandle = "" }) [
     headerBar p,
     mainContent p].
 
@@ -555,7 +593,7 @@ headerBar p =
         G.bind @Client.q,
         G.enterWith @Msg RunSearch @Client.q,
         G.utilities [G.Width (G.Px 280)]],
-      UI.button { UI.btn | kind = UI.Plain, size = UI.Caption } [G.sendWith @Msg RunSearch @Client.q] "Search"],
+      UI.button { UI.btn | kind = UI.Plain, size = UI.Caption } [G.Att "data-search-action" "", G.sendWith @Msg RunSearch @Client.q] "Search"],
     UI.hstack { UI.stack | align = UI.Center, gap = 3, wrap = True } [
       keyStatusPill p,
       UI.label { UI.txt | size = UI.Caption, tone = UI.Faint } "{p.cat.recordCount} records"]].
@@ -585,28 +623,46 @@ uploadPanel p =
     UI.hstack { UI.stack | justify = UI.Between, align = UI.Center, wrap = True, gap = 2 } [
       UI.vstack { UI.stack | gap = 1 } [
         UI.label { UI.txt | size = UI.Strong } "Quick Upload (Paste, Drop, or Pick — multiple files create an album)",
-        UI.label { UI.txt | size = UI.Caption, tone = UI.Muted } "Press Cmd+V / Ctrl+V anywhere, drag one or more images here, or pick files. EXIF/GPS metadata is stripped in your browser before hashing."],
+        UI.label { UI.txt | size = UI.Caption, tone = UI.Muted } "Press Cmd+V / Ctrl+V anywhere, drag one or more images here, or pick files. EXIF metadata, including GPS coordinates, is removed before storage."],
       UI.hstack { UI.stack | align = UI.Center, gap = 2 } [
         UI.button { UI.btn | kind = UI.Pill, size = UI.Caption } [G.send @Msg ToggleVisibility] "Visibility: {p.uploadVisibility}",
         UI.input UI.field Up.fileInput]],
+    UI.label { UI.txt | size = UI.Caption, tone = UI.Muted }
+      (if p.uploadVisibility == "public" then "Public uploads appear in the gallery and search." else "Unlisted uploads are visible to anyone with the link."),
     if not hasKey then
       UI.label { UI.txt | size = UI.Caption, tone = UI.Muted } "Create or import an Ed25519 key in the header to sign uploads."
     else if tier == "anonymous" then
       UI.hstack { UI.stack | align = UI.Center, gap = 2, wrap = True } [
-        UI.label { UI.txt | size = UI.Caption, tone = UI.Muted } "Register a handle to start uploading (Probation tier: unlisted, up to 20 images):",
+        UI.label { UI.txt | size = UI.Caption, tone = UI.Muted } "Register a handle to start uploading (up to 20 images and 100 MiB on probation):",
         UI.input { UI.field | placeholder = "handle (3-24 chars)", fill = UI.Natural } [
           G.bind @Client.regHandle,
           G.enterWith @Msg RequestRegister @Client.regHandle,
           G.utilities [G.Width (G.Px 180)]],
         UI.button { UI.btn | kind = UI.Primary, size = UI.Caption } [G.sendWith @Msg RequestRegister @Client.regHandle] "Register"]
     else if tier == "probation" then
-      UI.label { UI.txt | size = UI.Caption, tone = UI.Muted } "Probation account ({probCount}/{Log.probationMaxImages} images used) — uploads are unlisted until granted trusted status."
+      UI.label { UI.txt | size = UI.Caption, tone = UI.Muted } "Probation account ({probCount}/{Log.probationMaxImages} images used). 100 MiB storage limit."
     else if not canUp then
       UI.label { UI.txt | size = UI.Caption, tone = UI.Danger } "Account upload privileges are currently {tier}."
     else UI.none Unit,
+    UI.element "div" [G.own "local-upload", G.Att "data-upload-progress" "", G.Att "hidden" "", G.Att "role" "status"] [
+      UI.element "progress" [G.Att "aria-label" "Uploading"] Nil,
+      UI.element "span" Nil Nil],
     if strlen p.uploadStatus > 0 then UI.badge UI.Accent p.uploadStatus else UI.none Unit,
     if strlen p.uploadError > 0 then UI.label { UI.txt | size = UI.Caption, tone = UI.Danger } p.uploadError else UI.none Unit,
     if strlen p.keyError > 0 then UI.label { UI.txt | size = UI.Caption, tone = UI.Danger } p.keyError else UI.none Unit].
+
+myUploads : Proj -> G.Node .
+myUploads p =
+  if strlen p.pubkey != 64 then UI.none Unit
+  else if not p.libraryOpen then
+    UI.button { UI.btn | kind = UI.Plain } [G.send @Msg ShowUploads] "My unlisted uploads"
+  else
+    items = Log.unlistedUploads p.cat p.pubkey;
+    UI.vstack { UI.stack | gap = 3 } [
+      UI.label { UI.txt | size = UI.Heading } "My unlisted uploads",
+      UI.label { UI.txt | size = UI.Caption, tone = UI.Muted } "Only you see this list. Anyone with a link can open the corresponding image or album.",
+      if items == Nil then UI.label UI.txt "No unlisted uploads for this key."
+      else UI.hstack { UI.stack | gap = 4, wrap = True, align = UI.Start } (L.map (feedCard p.cat) items)].
 
 mainContent : Proj -> G.Node .
 mainContent p = case p.route of
@@ -614,7 +670,8 @@ mainContent p = case p.route of
       items = Log.publicFeedSorted p.cat sort seed;
       UI.vstack { UI.stack | gap = 4 } [
         uploadPanel p,
-        galleryView p.cat p.ocr O.None "Gallery" "" "/" "" sort page perPage seed items]
+        myUploads p,
+        galleryView p.cat p.ocr O.None "Public gallery" "" "/" "" sort page perPage seed items]
   | SearchRoute q sort page perPage seed ->
       items = Search.searchCatalogueWithOcr p.cat p.ocr q sort seed;
       pq = Search.parseQuery q;
@@ -675,7 +732,7 @@ galleryView cat ocr ocrTerm heading subtitle basePath q sort page perPage seed i
     sortBar basePath q sort perPage seed,
     if slice == Nil then
       UI.card UI.panel [
-        UI.label { UI.txt | size = UI.Body, tone = UI.Muted } "No matching public items."]
+        UI.label { UI.txt | size = UI.Body, tone = UI.Muted } (if basePath == "/" then "No public uploads yet. Unlisted uploads are kept out of this gallery." else "No matching public items.")]
     else
       UI.hstack { UI.stack | gap = 4, wrap = True, align = UI.Start } (L.map (feedCardWithOcr cat ocr ocrTerm) slice),
     pagerBar basePath q sort curPage perPage pages seed].
@@ -720,7 +777,7 @@ feedCardWithOcr cat ocr ocrTerm item = case item of
 
 thumbFrame : String -> String -> Int -> Int -> G.Node .
 thumbFrame src alt w h =
-  UI.element "div" [G.utilities [
+  UI.element "div" [G.Att "data-photo" "", G.utilities [
       G.Width (G.Pct 100), G.Height (G.Px 180), G.Display G.Flex,
       G.AlignItems G.AlignCenter, G.JustifyContent G.JustifyCenter,
       G.Background (G.Rgb 14 16 20), G.Radius (G.Px 6), G.Overflow G.OverflowHidden]] [
@@ -931,6 +988,35 @@ tagLink tag =
 
 # ---- album viewer (/a/<album-id>) --------------------------------------------
 
+# The browser owns the dialog. Keep ordinary image links for sharing and navigation.
+albumPreview : String -> List Log.ImageEntry -> G.Node .
+albumPreview id members = case members of
+    Nil -> UI.none Unit
+  | entry :: _ ->
+      UI.element "dialog" [G.own "preview-{id}", G.Att "data-preview" "", G.Att "aria-label" "Album quick view",
+        G.utilities [G.Width (G.Pct 95), G.Radius (G.Px 12), G.Padding (G.Px 12)]] [
+        UI.vstack { UI.stack | gap = 2 } [
+          UI.hstack { UI.stack | align = UI.Center, gap = 3, wrap = True } [
+            UI.button UI.btn [G.Att "data-step" "-1", G.Att "data-nav-prev" ""] "← Previous",
+            UI.button UI.btn [G.Att "data-step" "1", G.Att "data-nav-next" ""] "Next →",
+            UI.button UI.btn [G.Att "data-close-preview" ""] "Close",
+            UI.element "span" [G.Att "data-caption" "", G.Att "aria-live" "polite"] Nil],
+          viewerToolbar entry.latest "" emptyViewerParams,
+          UI.element "div" [G.Att "data-preview-stage" "", G.Att "data-photo" "", G.utilities [
+            G.Position G.Relative, G.Width (G.Pct 100), G.Height (G.Vh 65),
+            G.Overflow G.OverflowHidden, G.Radius (G.Px 8)]] [
+              UI.element "div" [Viewer.canvasAttr, G.utilities [G.Position G.Absolute, G.Top (G.Px 0), G.Left (G.Px 0)]] Nil]]].
+
+albumCard : Log.Catalogue -> Log.ImageEntry -> G.Node .
+albumCard cat e =
+  r = e.latest;
+  UI.vstack { UI.stack | gap = 1 } [
+    feedCard cat (Log.FeedImage e),
+    UI.button { UI.btn | kind = UI.Plain } [
+      G.Att "data-preview-src" "/o/{r.full.hash}", G.Att "data-title" r.title,
+      G.Att "data-rev-path" "/i/{e.id}/v/{r.rev}",
+      G.Att "data-nat-w" (str r.width), G.Att "data-nat-h" (str r.height)] "Quick view"].
+
 albumView : Proj -> String -> G.Node .
 albumView p id =
   cat = p.cat;
@@ -946,6 +1032,12 @@ albumView p id =
           UI.hstack { UI.stack | gap = 2, align = UI.Center } [
             UI.badge UI.Accent "{L.length members} images",
             UI.button { UI.btn | kind = UI.Primary, size = UI.Caption } (Clip.copyPath "Album link" "/a/{alb.id}") "Copy album link",
+            UI.badge UI.Muted alb.visibility,
+            if canPublishAlbum p.pubkey alb members and p.uploadStatus == "" then
+              UI.button { UI.btn | kind = UI.Plain } [G.send @Msg (PublishAlbum alb.id)] "Make album and {L.length members} images public"
+            else UI.none Unit,
+            if strlen p.uploadStatus > 0 then UI.badge UI.Accent p.uploadStatus else UI.none Unit,
+            if strlen p.keyError > 0 then UI.label { UI.txt | tone = UI.Danger } p.keyError else UI.none Unit,
             if canTombstone p.operators p.pubkey alb.pubkey then
               UI.button { UI.btn | kind = UI.Destructive, size = UI.Caption } [G.send @Msg (RequestTombstone "album" alb.id)] "Delete album"
             else UI.none Unit]],
@@ -953,7 +1045,8 @@ albumView p id =
           UI.label { UI.txt | size = UI.Title } (if strlen alb.title > 0 then alb.title else alb.id),
           if strlen alb.description > 0 then UI.label { UI.txt | size = UI.Body, tone = UI.Muted, pre = True } alb.description else UI.none Unit,
           if alb.tags != Nil then UI.hstack { UI.stack | gap = 2, wrap = True } (L.map tagLink alb.tags) else UI.none Unit],
-        UI.hstack { UI.stack | gap = 4, wrap = True, align = UI.Start } (L.map (fn e -> feedCard cat (Log.FeedImage e)) members)].
+        UI.hstack { UI.stack | gap = 4, wrap = True, align = UI.Start } (L.map (albumCard cat) members),
+        albumPreview id members].
 
 problemCard : String -> String -> G.Node .
 problemCard heading body =
@@ -971,10 +1064,10 @@ pageScript u =
   clip = Clip.engine @Msg Copied CopyFailed;
   up = Up.engine @Msg SignUpload UploadReady UploadProgress UploadFailed;
   vw = Viewer.engine @Msg Copied CopyFailed;
-  strJoin "\n" [LJ.src Unit, Keys.script keys, Clip.script clip, Up.script up, Viewer.script vw].
+  strJoin "\n" [LJ.src Unit, Keys.script keys, Clip.script clip, Up.script up, Viewer.script vw, Loading.script Unit].
 
-serve : String -> String -> Int -> List String -> (Int -> Unit) -> Result String String .
-serve root host port operators onReady =
+serveGallery : String -> String -> Int -> List String -> (Int -> Unit) -> Result String String .
+serveGallery root host port operators onReady =
   case Log.loadCatalogue operators root of
     Err why -> Err "cannot load catalogue: {why}"
   | Ok cat ->
@@ -995,7 +1088,7 @@ serve root host port operators onReady =
         fields = Nil,
         codec = @Msg,
         subs = (fn _ -> Nil),
-        css = (fn p -> UI.css (viewTree p)),
+        css = (fn p -> UI.css (viewTree p) + Loading.css),
         cache = Unit,
         view = (fn _ p cache -> (G.renderStyled (viewTree p), cache)),
         project = project,

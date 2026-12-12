@@ -11,6 +11,7 @@
 #   /upload/...           upload protocol (begin, have, PUT /upload/<sid>/<hash>, commit)
 
 Store = use "store".
+UploadImage = use "upload_image".
 Img = use "image_header".
 Log = use "log".
 Policy = use "upload_policy".
@@ -391,21 +392,27 @@ uploadPut cfg conn req =
         _ :: _ -> writeText conn 400 "expected PUT /upload/<session>/<hash>\n"
       | Nil ->
           if not (Store.validHash hash) then writeText conn 400 "invalid target hash\n"
-          else case Img.validate req.body of
-            Err why -> writeText conn 400 "invalid image: {why}\n"
-          | Ok info ->
-              signature = O.withDefault "" (H.header "x-upload-signature" req);
-              (case Policy.storeAuthorized cfg session signature hash req.body of
-                Err why -> writeText conn 403 "upload refused: {why}\n"
-              | Ok stored ->
-                  writeJson conn 200 (J.object [
-                    ("bytes", J.Integer info.bytes),
-                    ("ext", J.Text info.ext),
-                    ("has_alpha", J.Boolean info.hasAlpha),
-                    ("hash", J.Text stored),
-                    ("height", J.Integer info.height),
-                    ("mime", J.Text info.mime),
-                    ("width", J.Integer info.width)])))).
+          else
+            # Old clients sign the input hash again at publication. Only clients
+            # that consume the returned metadata can accept changed bytes.
+            normalize = H.header "x-image-normalize" req == O.Some "exif-v1";
+            case (if normalize then UploadImage.prepare req.body else Ok req.body) of
+              Err why -> writeText conn 400 "invalid image: {why}\n"
+            | Ok cleaned -> (case Img.validate cleaned of
+                Err why -> writeText conn 400 "invalid image: {why}\n"
+              | Ok info ->
+                  signature = O.withDefault "" (H.header "x-upload-signature" req);
+                  (case Policy.storeAuthorized cfg session signature hash req.body cleaned of
+                    Err why -> writeText conn 403 "upload refused: {why}\n"
+                  | Ok stored ->
+                      writeJson conn 200 (J.object [
+                        ("bytes", J.Integer info.bytes),
+                        ("ext", J.Text info.ext),
+                        ("has_alpha", J.Boolean info.hasAlpha),
+                        ("hash", J.Text stored),
+                        ("height", J.Integer info.height),
+                        ("mime", J.Text info.mime),
+                        ("width", J.Integer info.width)]))))).
 
 uploadCommit : HandlerCfg -> ST.Stream -> { method : String, path : String, query : String, headers : List (String, String), body : String } -> Unit .
 uploadCommit cfg conn req =

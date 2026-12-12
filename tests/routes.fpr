@@ -9,6 +9,7 @@ Log = use "../src/log".
 Ocr = use "../src/ocr".
 Crypto = use "../src/crypto".
 Live = use "std/live".
+L = use "std/list".
 Test = use "std/test".
 D = use "std/digest".
 F = use "std/file".
@@ -30,6 +31,8 @@ mkProj route cat ops pub = {
   ocr = Ocr.emptyIndex Unit,
   operators = ops,
   pubkey = pub,
+  screenUrl = "/",
+  libraryOpen = False,
   keyError = "",
   uploadStatus = "",
   uploadError = "",
@@ -127,7 +130,8 @@ main =
 
   # Batch upload (2 images -> signs img1, img2, then PublishAlbum -> navigates to /a/<albId>)
   batchJson = J.render (J.object [("batch", J.Sequence [oneMan, oneMan])]);
-  (b1, c1) = App.update (Live.Msg 1 (App.UploadReady batchJson)) m6;
+  (unlisted, _) = App.update (Live.Msg 1 App.ToggleVisibility) m6;
+  (b1, c1) = App.update (Live.Msg 1 (App.UploadReady batchJson)) unlisted;
   s1 = mustOk "bs1" (Crypto.signHex seedHex (strcat "fpr-signkey/v1\n" (extractSignMsg c1)));
   (b2, c2) = App.update (Live.Msg 1 (App.KeySigned pubHex s1)) b1;
   s2 = mustOk "bs2" (Crypto.signHex seedHex (strcat "fpr-signkey/v1\n" (extractSignMsg c2)));
@@ -137,9 +141,49 @@ main =
   albUrl = case c4 of Live.Navigate _ u :: _ -> u | _ -> "";
   batchAlbumOk = S.startsWith "/a/" albUrl and (case Log.getAlbum b4.cat (S.dropLeft 3 albUrl) of O.Some _ -> True | O.None -> False);
 
+  (home, _) = App.update (Live.Msg 1 (App.RouteTo "/")) b4;
+  (waiting, request) = App.update (Live.Msg 1 App.ShowUploads) home;
+  proof = mustOk "verify uploads" (Crypto.signHex seedHex (strcat Log.signkeyPrefix (extractSignMsg request)));
+  (opened, _) = App.update (Live.Msg 1 (App.KeySigned pubHex proof)) waiting;
+  (other, _) = App.update (Live.Joined 2) opened;
+  (claimed, _) = App.update (Live.Msg 2 (App.KeyFound pubHex)) other;
+  (challenge2, _) = App.update (Live.Msg 2 App.ShowUploads) claimed;
+  (replay, _) = App.update (Live.Msg 2 (App.KeySigned pubHex proof)) challenge2;
+  (forgot, _) = App.update (Live.Msg 1 App.ForgetKey) opened;
+  # A cancelled album publication leaves no public member behind.
+  policy = "{tmpRoot}/public-listings.sha256";
+  lines = S.split "\n" (mustOk "read log" (F.readText (Log.logPath tmpRoot)));
+  # The last three signed lines are the two unlisted images and their album.
+  hashes = L.map D.sha256 (L.take 3 (L.reverse (L.filter (fn line -> line != "") lines)));
+  _ = mustOk "list album only" (F.writeDurable policy (strJoin "\n" (L.take 1 hashes)));
+  partialListing = mustOk "partial listing" (Log.loadCatalogue [pubHex] tmpRoot);
+  _ = mustOk "list all" (F.writeDurable policy (strJoin "\n" hashes));
+  siteListed = mustOk "site listing" (Log.loadCatalogue [pubHex] tmpRoot);
+  _ = F.remove policy;
+  (start, prompt1) = App.update (Live.Msg 1 (App.PublishAlbum (S.dropLeft 3 albUrl))) b4;
+  signPrompt = fn prompt -> mustOk "publication signature" (Crypto.signHex seedHex (strcat Log.signkeyPrefix (extractSignMsg prompt)));
+  (part1, prompt2) = App.update (Live.Msg 1 (App.KeySigned pubHex (signPrompt prompt1))) start;
+  (part2, prompt3) = App.update (Live.Msg 1 (App.KeySigned pubHex (signPrompt prompt2))) part1;
+  during = mustOk "still unlisted" (Log.loadCatalogue [pubHex] tmpRoot);
+  (published, _) = App.update (Live.Msg 1 (App.KeySigned pubHex (signPrompt prompt3))) part2;
+  after = mustOk "published" (Log.loadCatalogue [pubHex] tmpRoot);
   _ = F.removeAll tmpRoot;
 
   Test.run [
+    Test.that "album listing alone cannot expose unlisted images" (Log.publicFeed partialListing False == Nil),
+    Test.that "site listing covers only selected records" (case Log.publicFeed siteListed False of Log.FeedAlbum a :: Nil -> "/a/{a.id}" == albUrl | _ -> False),
+    Test.that "gallery exposes loading targets" (S.contains "data-photo" galleryHtml and S.contains "data-screen" galleryHtml),
+    Test.that "loading feedback ships with the viewer" (S.contains "ip-loading" scriptJs and S.contains "data-ready" scriptJs),
+    Test.equal "upload default" "public" (App.project 1 m2).uploadVisibility,
+    Test.that "unfinished album remains unlisted" (Log.publicFeed during False == Nil),
+    Test.that "published album replays as one public item" (case Log.publicFeed after False of Log.FeedAlbum a :: Nil -> "/a/{a.id}" == albUrl | _ -> False),
+    Test.that "publishing preserves image quota" (Log.probationUsage after pubHex == Log.probationUsage during pubHex),
+    Test.that "home hides unlisted album before proof" (not (S.contains albUrl (renderedHtml (App.mainContent (App.project 1 home))))),
+    Test.that "verified owner can reopen album from home" (S.contains albUrl (renderedHtml (App.mainContent (App.project 1 opened)))),
+    Test.that "unlisted members grouped once" (case Log.unlistedUploads opened.cat pubHex of Log.FeedAlbum _ :: Nil -> True | _ -> False),
+    Test.that "unlisted absent from public and unrelated account" (Log.publicFeed opened.cat False == Nil and Log.unlistedUploads opened.cat h == Nil),
+    Test.that "proof cannot be replayed in a second session" (not (App.project 2 replay).libraryOpen),
+    Test.that "forget closes owner list" (not (App.project 1 forgot).libraryOpen),
     Test.equal "parseRoute parses sort/page/per_page" (App.GalleryRoute "oldest" 2 12 "1") pGallery.route,
     Test.equal "parseRoute parses /search?q=..." (App.SearchRoute "tag:sky" "largest" 1 24 "1") pSearch.route,
     Test.equal "parseRoute parses /i/<id>" (App.ImageRoute "sunset1" O.None App.emptyViewerParams) pImage.route,

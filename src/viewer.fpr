@@ -5,6 +5,7 @@
 # Uses std/view's G.own so std/live preserves interactive pan/zoom state across
 # updates on the same image/revision while resetting cleanly on navigation.
 
+L = use "std/list".
 JS = use "std/javascript".
 G = use "std/view".
 O = use "std/option".
@@ -24,6 +25,7 @@ engine codec copied failed = {
 stageAttrs : String -> Int -> Int -> Int -> O.Option Int -> O.Option Int -> O.Option String -> List G.Attr .
 stageAttrs imgId rev natW natH optX optY optZoom = [
   G.own "stage-{imgId}-v{rev}",
+  G.Att "data-photo" "",
   G.Att "data-viewer-stage" "",
   G.Att "data-rev-path" "/i/{imgId}/v/{rev}",
   G.Att "data-nat-w" (str natW),
@@ -47,6 +49,7 @@ backdropAttr mode = [G.Att "type" "button", G.Att "data-viewer-backdrop" mode].
 compareStageAttr : String -> Int -> Int -> List G.Attr .
 compareStageAttr imgId revA revB = [
   G.own "compare-{imgId}-v{revA}-v{revB}",
+  G.Att "data-photo" "",
   G.Att "data-compare-stage" ""].
 
 compareTopAttr : G.Attr .
@@ -96,7 +99,7 @@ jsStateOf u = JS.Define "stateOf" ["stage"] [
       ("tx", JS.Number 0),
       ("ty", JS.Number 0),
       ("fit", JS.Boolean True),
-      ("pix", JS.Boolean False),
+      ("pix", f (n "prefs") "pixels"),
       ("nw", n "nw"),
       ("nh", n "nh"),
       ("px", JS.Number 0),
@@ -157,6 +160,7 @@ jsInitStage u = JS.Define "initStage" ["stage"] [
   JS.Const "st" (call (n "stateOf") [n "stage"]),
   JS.If (f (n "st") "inited") [JS.ReturnVoid] [],
   JS.Assign (f (n "st") "inited") (JS.Boolean True),
+  JS.Do (call (n "setBackdrop") [n "stage", f (n "prefs") "background"]),
   JS.Const "iz" (m (n "stage") "getAttribute" [t "data-init-zoom"]),
   JS.Const "ix" (m (n "stage") "getAttribute" [t "data-init-x"]),
   JS.Const "iy" (m (n "stage") "getAttribute" [t "data-init-y"]),
@@ -231,6 +235,8 @@ jsRunAct u = JS.Define "runAct" ["stage", "act"] [
     JS.Do (call (n "zoomAt") [n "stage", JS.Real "0.8", bin JS.Divide (f (n "r") "width") (JS.Number 2), bin JS.Divide (f (n "r") "height") (JS.Number 2)])]
   [JS.If (bin JS.Equal (n "act") (t "pixelated")) [
     JS.Assign (f (n "st") "pix") (JS.Unary JS.Not (f (n "st") "pix")),
+    JS.Assign (f (n "prefs") "pixels") (f (n "st") "pix"),
+    JS.Do (call (n "savePrefs") Nil),
     JS.Do (call (n "apply") [n "stage"])]
   [JS.If (bin JS.Equal (n "act") (t "copy-detail")) [
     JS.Do (call (n "copyDetail") [n "stage"])] []]]]]]].
@@ -254,7 +260,10 @@ jsListeners u = [
     JS.Const "bgEl" (m (n "tgt") "closest" [t "[data-viewer-backdrop]"]),
     JS.If (n "bgEl") [
       JS.Const "stage" (m (n "document") "querySelector" [t "[data-viewer-stage]"]),
-      JS.If (n "stage") [JS.Do (call (n "setBackdrop") [n "stage", m (n "bgEl") "getAttribute" [t "data-viewer-backdrop"]])] []] []]],
+      JS.If (n "stage") [
+        JS.Assign (f (n "prefs") "background") (attribute "bgEl" "data-viewer-backdrop"),
+        JS.Do (call (n "savePrefs") Nil),
+        JS.Do (call (n "setBackdrop") [n "stage", f (n "prefs") "background"])] []] []]],
 
   # Wheel pointer-centred zoom
   doM (n "document") "addEventListener" [t "wheel", fn1 "e" [
@@ -344,8 +353,79 @@ jsListeners u = [
   doM (n "window") "addEventListener" [t "resize", fn1 "_e" [
     JS.ForOf "stage" (m (n "document") "querySelectorAll" [t "[data-viewer-stage]"]) [
       JS.If (f (call (n "stateOf") [n "stage"]) "fit") [JS.Do (call (n "apply") [n "stage"])] []]]],
-  JS.Do (call (n "setInterval") [JS.Function Nil [JS.Do (call (n "bootStages") [])], JS.Number 300])].
+  doM (n "document") "addEventListener" [t "live:frame", fn1 "_e" [JS.Do (call (n "bootStages") [])]],
+  JS.Do (call (n "bootStages") Nil)].
 
 engineNodes u = JS.Const "_v" (JS.Number 1) :: jsTell u :: jsStateOf u :: jsUpdateReadout u :: jsApply u ::
   jsInitStage u :: jsZoomAt u :: jsSetActual u :: jsSetBackdrop u :: jsCopyDetail u :: jsRunAct u ::
-  jsBoot u :: jsListeners u.
+  jsBoot u :: L.append (preferences u) (L.append (preview u) (jsListeners u)).
+
+# Store display preferences only. Navigation and image URLs stay in the live page.
+# A delayed read must not overwrite a choice made while IndexedDB was opening.
+preferences u = [
+  JS.Let "prefs" (JS.Object [("background", t "dark"), ("pixels", JS.Boolean False)]),
+  JS.Let "dirty" (JS.Boolean False),
+  JS.Let "db" JS.Null,
+  JS.Define "savePrefs" Nil [
+    JS.Assign (n "dirty") (JS.Boolean True),
+    JS.Try [
+      JS.If (n "db") [
+        doM (m (m (n "db") "transaction" [t "settings", t "readwrite"]) "objectStore" [t "settings"]) "put" [n "prefs", t "viewer"]] []] "err" Nil Nil],
+  JS.Try [
+    JS.Const "openPrefs" (m (n "indexedDB") "open" [t "image-display", JS.Number 1]),
+    JS.Assign (f (n "openPrefs") "onupgradeneeded") (JS.Function Nil [
+      doM (f (n "openPrefs") "result") "createObjectStore" [t "settings"]]),
+    JS.Assign (f (n "openPrefs") "onsuccess") (JS.Function Nil [
+      JS.Assign (n "db") (f (n "openPrefs") "result"),
+      JS.If (n "dirty") [JS.Do (call (n "savePrefs") Nil), JS.ReturnVoid] Nil,
+      JS.Const "read" (m (m (m (n "db") "transaction" [t "settings"]) "objectStore" [t "settings"]) "get" [t "viewer"]),
+      JS.Assign (f (n "read") "onsuccess") (JS.Function Nil [
+        JS.If (bin JS.Or (n "dirty") (JS.Unary JS.Not (f (n "read") "result"))) [JS.ReturnVoid] Nil,
+        JS.Assign (n "prefs") (f (n "read") "result"),
+        JS.ForOf "stage" (m (n "document") "querySelectorAll" [t "[data-viewer-stage]"]) [
+          JS.Assign (f (call (n "stateOf") [n "stage"]) "pix") (f (n "prefs") "pixels"),
+          JS.Do (call (n "setBackdrop") [n "stage", f (n "prefs") "background"]),
+          JS.Do (call (n "apply") [n "stage"])]])])] "err" Nil Nil].
+
+# Quick view swaps just the canvas. Each image owns its loading callbacks.
+query root selector = m (n root) "querySelector" [t selector].
+attribute el key = m (n el) "getAttribute" [t key].
+preview u = [
+  JS.Define "previewImage" ["dlg", "index", "cards"] [
+    JS.Const "count" (f (n "cards") "length"),
+    JS.If (JS.Unary JS.Not (n "count")) [JS.ReturnVoid] Nil,
+    JS.Const "i" (bin JS.Modulo (bin JS.Add (n "index") (n "count")) (n "count")),
+    JS.Assign (f (n "dlg") "_index") (n "i"),
+    JS.Const "card" (JS.Index (n "cards") (n "i")),
+    JS.Const "stage" (query "dlg" "[data-preview-stage]"),
+    JS.Const "canvas" (query "stage" "[data-viewer-canvas]"),
+    JS.Const "caption" (query "dlg" "[data-caption]"),
+    JS.Const "photo" (JS.New (n "Image") Nil),
+    JS.Const "bar" (m (n "document") "createElement" [t "progress"]),
+    doM (n "bar") "setAttribute" [t "aria-label", t "Loading image"],
+    JS.Assign (f (n "photo") "alt") (attribute "card" "data-title"),
+    doM (n "caption") "replaceChildren" [
+      bin JS.Add (bin JS.Add (bin JS.Add (bin JS.Add (bin JS.Add (n "i") (JS.Number 1)) (t " / ")) (n "count")) (t " · ")) (f (n "photo") "alt"), n "bar"],
+    JS.Assign (f (n "photo") "onload") (JS.Function Nil [doM (n "bar") "remove" Nil]),
+    JS.Assign (f (n "photo") "onerror") (JS.Function Nil [doM (n "bar") "replaceWith" [t " · Image failed to load"]]),
+    doM (n "canvas") "replaceChildren" [n "photo"],
+    JS.Assign (f (n "photo") "src") (attribute "card" "data-preview-src"),
+    JS.ForOf "attr" (JS.Array [t "data-nat-w", t "data-nat-h", t "data-rev-path"]) [
+      doM (n "stage") "setAttribute" [n "attr", m (n "card") "getAttribute" [n "attr"]]],
+    JS.Assign (f (n "stage") "_vstate") JS.Null,
+    doM (n "stage") "setAttribute" [t "data-viewer-stage", t ""],
+    JS.If (JS.Unary JS.Not (f (n "dlg") "open")) [
+      JS.Assign (f (n "dlg") "onclose") (JS.Function Nil [
+        doM (n "canvas") "replaceChildren" Nil,
+        doM (n "stage") "removeAttribute" [t "data-viewer-stage"]]),
+      doM (n "dlg") "showModal" Nil] Nil,
+    JS.Do (call (n "initStage") [n "stage"])],
+  doM (n "document") "addEventListener" [t "click", fn1 "e" [
+    JS.Const "btn" (m (f (n "e") "target") "closest" [t "[data-preview-src],[data-step],[data-close-preview]"]),
+    JS.Const "dlg" (query "document" "dialog[data-preview]"),
+    JS.If (JS.Unary JS.Not (bin JS.And (n "dlg") (n "btn"))) [JS.ReturnVoid] Nil,
+    JS.If (m (n "btn") "hasAttribute" [t "data-close-preview"]) [doM (n "dlg") "close" Nil, JS.ReturnVoid] Nil,
+    JS.Const "cards" (m (n "Array") "from" [m (n "document") "querySelectorAll" [t "[data-preview-src]"]]),
+    JS.Const "step" (call (n "Number") [attribute "btn" "data-step"]),
+    JS.If (bin JS.And (n "step") (JS.Unary JS.Not (f (n "dlg") "open"))) [JS.ReturnVoid] Nil,
+    JS.Do (call (n "previewImage") [n "dlg", JS.Choose (n "step") (bin JS.Add (f (n "dlg") "_index") (n "step")) (m (n "cards") "indexOf" [n "btn"]), n "cards"])]]].
