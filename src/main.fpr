@@ -1,0 +1,382 @@
+profile extbase.
+# main.fpr -- ip: the image platform origin server, gallery, and CLI tools.
+#
+#   ip serve         [--root=data] [--host=127.0.0.1] [--port=8080] [--keys=keys.txt]
+#   ip keygen        [--out=operator.key]
+#   ip put           [--root=data] [--expect=HASH] FILE...
+#   ip verify        [--root=data] [--keys=keys.txt]
+#   ip register      [--root=data] --key=FILE --handle=HANDLE [--bio=TEXT]
+#   ip publish       [--root=data] --key=FILE [--id=ID] [--title=TITLE] [--desc=TEXT]
+#                    [--tags=a,b] [--visibility=public|unlisted] [--thumb=FILE] [--preview=FILE] FILE
+#   ip publish-album [--root=data] --key=FILE [--id=ID] [--title=TITLE] [--desc=TEXT]
+#                    [--tags=a,b] [--visibility=public|unlisted] [--cover=ID] IMAGE_ID...
+#   ip tombstone     [--root=data] --key=FILE [--kind=image|album] [--reason=TEXT] ID
+#   ip sweep         [--root=data] [--keys=keys.txt] [--dry-run]
+
+App = use "app".
+Store = use "store".
+Img = use "image_header".
+Log = use "log".
+Crypto = use "crypto".
+PR = use "std/program".
+F = use "std/file".
+P = use "std/path".
+S = use "std/string".
+L = use "std/list".
+O = use "std/option".
+Enc = use "std/encoding".
+C = use "std/clock".
+Proc = use "std/proc".
+
+usage = strJoin "\n" [
+  "usage: ip serve         [--root=data] [--host=127.0.0.1] [--port=8080] [--keys=keys.txt]",
+  "       ip keygen        [--out=operator.key]",
+  "       ip put           [--root=data] [--expect=HASH] FILE...",
+  "       ip verify        [--root=data] [--keys=keys.txt]",
+  "       ip register      [--root=data] --key=FILE --handle=HANDLE [--bio=TEXT]",
+  "       ip publish       [--root=data] --key=FILE [--id=ID] [--title=TITLE] [--desc=TEXT]",
+  "                        [--tags=a,b] [--visibility=public|unlisted] [--thumb=FILE] [--preview=FILE] FILE",
+  "       ip publish-album [--root=data] --key=FILE [--id=ID] [--title=TITLE] [--desc=TEXT]",
+  "                        [--tags=a,b] [--visibility=public|unlisted] [--cover=ID] IMAGE_ID...",
+  "       ip tombstone     [--root=data] --key=FILE [--kind=image|album] [--reason=TEXT] ID",
+  "       ip sweep         [--root=data] [--keys=keys.txt] [--dry-run]"].
+
+main = case PR.args Unit of
+    command :: rest -> (case splitOpts rest of
+        Err why -> PR.fail 2 "ip {command}: {why}"
+      | Ok (opts, operands) -> dispatch command opts operands)
+  | Nil -> PR.fail 2 usage.
+
+dispatch : String -> List (String, String) -> List String -> Unit .
+dispatch command opts operands =
+  known = if command == "serve" then ["root", "host", "port", "keys"]
+    else if command == "keygen" then ["out"]
+    else if command == "put" then ["root", "expect"]
+    else if command == "verify" then ["root", "keys"]
+    else if command == "register" then ["root", "key", "handle", "bio"]
+    else if command == "publish" then ["root", "key", "id", "title", "desc", "tags", "visibility", "thumb", "preview"]
+    else if command == "publish-album" then ["root", "key", "id", "title", "desc", "tags", "visibility", "cover"]
+    else if command == "tombstone" then ["root", "key", "kind", "reason"]
+    else if command == "sweep" then ["root", "keys", "dry-run"]
+    else Nil;
+  case L.find (fn o -> case o of (name, _) -> not (L.member name known)) opts of
+    O.Some (name, _) -> PR.fail 2 (if known == Nil then usage else "ip {command}: unknown option --{name}\n{usage}")
+  | O.None ->
+      if command == "serve" then serveCommand opts operands
+      else if command == "keygen" then keygenCommand opts operands
+      else if command == "put" then putCommand opts operands
+      else if command == "verify" then verifyCommand opts operands
+      else if command == "register" then registerCommand opts operands
+      else if command == "publish" then publishCommand opts operands
+      else if command == "publish-album" then publishAlbumCommand opts operands
+      else if command == "tombstone" then tombstoneCommand opts operands
+      else if command == "sweep" then sweepCommand opts operands
+      else PR.fail 2 usage.
+
+# ---- option parsing ----------------------------------------------------------
+
+splitOpts : List String -> Result (List (String, String), List String) String .
+splitOpts args =
+  final = L.fold (fn acc a -> case acc of
+      Err why -> Err why
+    | Ok (opts, operands, ended) ->
+        if ended or not (S.startsWith "--" a) or a == "-" then Ok (opts, a :: operands, ended)
+        else if a == "--" then Ok (opts, operands, True)
+        else
+          body = S.dropLeft 2 a;
+          case S.indexOf "=" body of
+            O.Some i -> Ok ((S.left i body, S.dropLeft (i + 1) body) :: opts, operands, ended)
+          | O.None -> Ok ((body, "") :: opts, operands, ended))
+    (Ok (Nil, Nil, False)) args;
+  case final of
+    Err why -> Err why
+  | Ok (opts, operands, _) -> Ok (L.reverse opts, L.reverse operands).
+
+optVal : String -> String -> List (String, String) -> String .
+optVal name fallback opts = case L.find (fn o -> case o of (n, _) -> n == name) opts of
+    O.Some (_, v) -> v
+  | O.None -> fallback.
+
+hasOpt : String -> List (String, String) -> Bool .
+hasOpt name opts = L.any (fn o -> case o of (n, _) -> n == name) opts.
+
+optInt : String -> Int -> List (String, String) -> Result Int String .
+optInt name fallback opts =
+  if not (hasOpt name opts) then Ok fallback
+  else case S.toInt (optVal name "" opts) of
+    Ok n -> if n >= 0 then Ok n else Err "--{name} must not be negative"
+  | Err _ -> Err "--{name} takes a whole number".
+
+loadOperators : List (String, String) -> Result (List String) String .
+loadOperators opts =
+  if not (hasOpt "keys" opts) then Ok Nil
+  else
+    path = optVal "keys" "" opts;
+    case F.readText path of
+      Err why -> Err "cannot read keys file {path}: {why}"
+    | Ok text ->
+        lines = L.filter (fn l -> strlen l > 0 and not (S.startsWith "#" l)) (L.map S.trim (S.split "\n" text));
+        Ok lines.
+
+readSeedHex : String -> Result String String .
+readSeedHex path =
+  case F.readText path of
+    Err why -> Err "cannot read key {path}: {why}"
+  | Ok text ->
+      seedHex = S.trim text;
+      case Crypto.seedFromHex seedHex of
+        Err why -> Err "{path}: {why}"
+      | Ok _ -> Ok seedHex.
+
+parseTags : String -> List String .
+parseTags raw =
+  if strlen (S.trim raw) == 0 then Nil
+  else L.filter (fn t -> strlen t > 0) (L.map S.trim (S.split "," raw)).
+
+# ---- ip serve ----------------------------------------------------------------
+
+serveCommand : List (String, String) -> List String -> Unit .
+serveCommand opts operands =
+  if operands != Nil then PR.fail 2 "ip serve takes no operands\n{usage}"
+  else
+    root = optVal "root" "data" opts;
+    host = optVal "host" "127.0.0.1" opts;
+    case (optInt "port" 8080 opts, loadOperators opts, Store.open root) of
+      (Err why, _, _) -> PR.fail 2 why
+    | (_, Err why, _) -> PR.fail 1 "ip serve: {why}"
+    | (_, _, Err why) -> PR.fail 1 "ip serve: {why}"
+    | (Ok port, Ok operators, Ok _) ->
+        if port > 65535 then PR.fail 2 "--port must be at most 65535"
+        else case App.serve root host port operators (fn p -> Unit) of
+          Err why -> PR.fail 1 "ip serve: {why}"
+        | Ok _ -> Unit.
+
+# ---- ip keygen ---------------------------------------------------------------
+
+keygenCommand : List (String, String) -> List String -> Unit .
+keygenCommand opts operands =
+  if operands != Nil then PR.fail 2 "ip keygen takes no operands\n{usage}"
+  else case Crypto.generateSeed Unit of
+    Err why -> PR.fail 1 "ip keygen: {why}"
+  | Ok seed ->
+      seedHex = Enc.hex seed;
+      case Crypto.publicKeyHex seedHex of
+        Err why -> PR.fail 1 "ip keygen: {why}"
+      | Ok pubHex ->
+          if hasOpt "out" opts then
+            outPath = optVal "out" "" opts;
+            case F.writeText outPath "{seedHex}\n" of
+              Err why -> PR.fail 1 "ip keygen: cannot write {outPath}: {why}"
+            | Ok _ -> print "wrote {outPath}\npubkey {pubHex}"
+          else print "seed   {seedHex}\npubkey {pubHex}".
+
+# ---- ip put ------------------------------------------------------------------
+
+putCommand : List (String, String) -> List String -> Unit .
+putCommand opts files =
+  expect = if hasOpt "expect" opts then O.Some (S.toLower (optVal "expect" "" opts)) else O.None;
+  if files == Nil then PR.fail 2 "ip put: name the files to store\n{usage}"
+  else if O.isSome expect and L.length files != 1 then PR.fail 2 "ip put: --expect names the hash of one file"
+  else case Store.open (optVal "root" "data" opts) of
+    Err why -> PR.fail 1 "ip put: {why}"
+  | Ok st ->
+      failed = L.fold (fn n file -> case Store.putFile st expect file of
+          Ok h -> _ = print "{h}  {file}"; n
+        | Err why -> _ = Sys.stderr "ip put: {file}: {why}\n"; n + 1) 0 files;
+      if failed > 0 then PR.fail 1 "ip put: {failed} of {L.length files} files not stored" else Unit.
+
+# ---- ip verify ---------------------------------------------------------------
+
+verifyCommand : List (String, String) -> List String -> Unit .
+verifyCommand opts operands =
+  if operands != Nil then PR.fail 2 "ip verify takes no operands\n{usage}"
+  else
+    root = optVal "root" "data" opts;
+    case (Store.open root, loadOperators opts) of
+      (Err why, _) -> PR.fail 1 "ip verify: {why}"
+    | (_, Err why) -> PR.fail 1 "ip verify: {why}"
+    | (Ok st, Ok operators) ->
+        case Store.names st of
+          Err why -> PR.fail 1 "ip verify: {why}"
+        | Ok names ->
+            damaged = L.fold (fn n h -> case Store.verify st h of
+                Ok _ -> n
+              | Err why -> _ = print "damaged: {why}"; n + 1) 0 names;
+            case Log.loadCatalogue operators root of
+              Err why -> PR.fail 1 "ip verify: control log error: {why}"
+            | Ok cat ->
+                _ = print "{L.length names} objects ({damaged} damaged), {cat.recordCount} control log records verified";
+                if damaged > 0 then PR.exit 1 else Unit.
+
+# ---- ip register -------------------------------------------------------------
+
+registerCommand : List (String, String) -> List String -> Unit .
+registerCommand opts operands =
+  if operands != Nil then PR.fail 2 "ip register takes no operands\n{usage}"
+  else if not (hasOpt "key" opts) or not (hasOpt "handle" opts) then
+    PR.fail 2 "ip register requires --key=FILE and --handle=HANDLE\n{usage}"
+  else
+    root = optVal "root" "data" opts;
+    handle = optVal "handle" "" opts;
+    bio = optVal "bio" "" opts;
+    case readSeedHex (optVal "key" "" opts) of
+      Err why -> PR.fail 1 "ip register: {why}"
+    | Ok seedHex -> (case Crypto.publicKeyHex seedHex of
+        Err why -> PR.fail 1 "ip register: {why}"
+      | Ok pubHex ->
+          rec = Log.RecRegister { handle = handle, pubkey = pubHex, bio = bio, ts = C.now Unit };
+          case Log.signRecord seedHex rec of
+            Err why -> PR.fail 1 "ip register: {why}"
+          | Ok sr -> (case Log.appendRecord Nil root sr of
+              Err why -> PR.fail 1 "ip register: {why}"
+            | Ok _ -> print "registered @{handle} ({pubHex})")).
+
+# ---- ip publish --------------------------------------------------------------
+
+# Load, validate, and store one image file, returning a Log.Variant.
+ingestImage : Store.Store -> String -> Result (Img.ImageInfo, Log.Variant) String .
+ingestImage st path =
+  case F.readBytes path of
+    Err why -> Err "read {path}: {why}"
+  | Ok bytes -> (case Img.validate bytes of
+      Err why -> Err "{path}: {why}"
+    | Ok info -> (case Store.putBytes st O.None bytes of
+        Err why -> Err "{path}: {why}"
+      | Ok h ->
+          variant = { hash = h, width = info.width, height = info.height, bytes = info.bytes, mime = info.mime };
+          Ok (info, variant))).
+
+# Optionally resize an image using macOS sips when --thumb/--preview isn't given and the image is larger than maxPx.
+maybeResizeWithSips : String -> String -> Int -> Result (O.Option String) String .
+maybeResizeWithSips tmpDir srcPath maxPx =
+  outPath = P.join tmpDir "sips-{maxPx}-{Sys.timeUs Unit}.png";
+  case Proc.run ["/usr/bin/sips", "-Z", str maxPx, "-s", "format", "png", srcPath, "--out", outPath] of
+    Ok r -> if r.status == 0 and F.exists outPath then Ok (O.Some outPath) else Ok O.None
+  | Err _ -> Ok O.None.
+
+publishCommand : List (String, String) -> List String -> Unit .
+publishCommand opts operands =
+  if not (hasOpt "key" opts) then PR.fail 2 "ip publish requires --key=FILE\n{usage}"
+  else case operands of
+    Nil -> PR.fail 2 "ip publish: name one image file\n{usage}"
+  | filePath :: extra -> if extra != Nil then PR.fail 2 "ip publish: name one image file\n{usage}" else
+      root = optVal "root" "data" opts;
+      case (Store.open root, readSeedHex (optVal "key" "" opts)) of
+        (Err why, _) -> PR.fail 1 "ip publish: {why}"
+      | (_, Err why) -> PR.fail 1 "ip publish: {why}"
+      | (Ok st, Ok seedHex) -> (case Crypto.publicKeyHex seedHex of
+          Err why -> PR.fail 1 "ip publish: {why}"
+        | Ok pubHex -> (case ingestImage st filePath of
+            Err why -> PR.fail 1 "ip publish: {why}"
+          | Ok (fullInfo, fullVar) ->
+              thumbRes = if hasOpt "thumb" opts then ingestImage st (optVal "thumb" "" opts)
+                else if fullInfo.width <= 480 and fullInfo.height <= 480 then Ok (fullInfo, fullVar)
+                else (case maybeResizeWithSips (P.join root "tmp") filePath 480 of
+                    Ok (O.Some tmpThumb) ->
+                      r = ingestImage st tmpThumb;
+                      _ = F.remove tmpThumb;
+                      (case r of Ok ok -> Ok ok | Err _ -> Ok (fullInfo, fullVar))
+                  | _ -> Ok (fullInfo, fullVar));
+              previewRes = if hasOpt "preview" opts then (case ingestImage st (optVal "preview" "" opts) of Ok (_, v) -> Ok (O.Some v) | Err why -> Err why)
+                else if fullInfo.width <= 1600 and fullInfo.height <= 1600 then Ok O.None
+                else (case maybeResizeWithSips (P.join root "tmp") filePath 1600 of
+                    Ok (O.Some tmpPv) ->
+                      r = ingestImage st tmpPv;
+                      _ = F.remove tmpPv;
+                      (case r of Ok (_, v) -> Ok (O.Some v) | Err _ -> Ok O.None)
+                  | _ -> Ok O.None);
+              case (thumbRes, previewRes) of
+                (Err why, _) -> PR.fail 1 "ip publish: thumb: {why}"
+              | (_, Err why) -> PR.fail 1 "ip publish: preview: {why}"
+              | (Ok (_, thumbVar), Ok optPreview) ->
+                  id = if hasOpt "id" opts then optVal "id" "" opts else S.left 12 fullVar.hash;
+                  title = optVal "title" id opts;
+                  desc = optVal "desc" "" opts;
+                  tags = parseTags (optVal "tags" "" opts);
+                  vis = optVal "visibility" "public" opts;
+                  rec = Log.RecPublish {
+                    id = id, rev = 1, prev = "", pubkey = pubHex,
+                    title = title, description = desc, tags = tags, visibility = vis,
+                    mime = fullInfo.mime, ext = fullInfo.ext,
+                    width = fullInfo.width, height = fullInfo.height,
+                    thumb = thumbVar, preview = optPreview, full = fullVar,
+                    ts = C.now Unit };
+                  case Log.signRecord seedHex rec of
+                    Err why -> PR.fail 1 "ip publish: {why}"
+                  | Ok sr -> (case Log.appendRecord Nil root sr of
+                      Err why -> PR.fail 1 "ip publish: {why}"
+                    | Ok _ -> print "published {id} ({fullInfo.width}x{fullInfo.height} {fullInfo.mime}) /i/{id} /f/{id}.{fullInfo.ext}"))).
+
+# ---- ip publish-album --------------------------------------------------------
+
+publishAlbumCommand : List (String, String) -> List String -> Unit .
+publishAlbumCommand opts operands =
+  if not (hasOpt "key" opts) then PR.fail 2 "ip publish-album requires --key=FILE\n{usage}"
+  else if operands == Nil then PR.fail 2 "ip publish-album: name one or more image IDs\n{usage}"
+  else
+    root = optVal "root" "data" opts;
+    case readSeedHex (optVal "key" "" opts) of
+      Err why -> PR.fail 1 "ip publish-album: {why}"
+    | Ok seedHex -> (case Crypto.publicKeyHex seedHex of
+        Err why -> PR.fail 1 "ip publish-album: {why}"
+      | Ok pubHex ->
+          firstId = O.withDefault "" (L.head operands);
+          id = if hasOpt "id" opts then optVal "id" "" opts else "alb-{C.now Unit}";
+          cover = optVal "cover" firstId opts;
+          title = optVal "title" id opts;
+          desc = optVal "desc" "" opts;
+          tags = parseTags (optVal "tags" "" opts);
+          vis = optVal "visibility" "public" opts;
+          rec = Log.RecPublishAlbum {
+            id = id, pubkey = pubHex, title = title, description = desc,
+            tags = tags, visibility = vis, cover = cover, items = operands,
+            ts = C.now Unit };
+          case Log.signRecord seedHex rec of
+            Err why -> PR.fail 1 "ip publish-album: {why}"
+          | Ok sr -> (case Log.appendRecord Nil root sr of
+              Err why -> PR.fail 1 "ip publish-album: {why}"
+            | Ok _ -> print "published album {id} ({L.length operands} images) /a/{id}")).
+
+# ---- ip tombstone ------------------------------------------------------------
+
+tombstoneCommand : List (String, String) -> List String -> Unit .
+tombstoneCommand opts operands =
+  if not (hasOpt "key" opts) then PR.fail 2 "ip tombstone requires --key=FILE\n{usage}"
+  else case operands of
+    Nil -> PR.fail 2 "ip tombstone: name one target ID\n{usage}"
+  | target :: extra -> if extra != Nil then PR.fail 2 "ip tombstone: name one target ID\n{usage}" else
+      root = optVal "root" "data" opts;
+      kind = optVal "kind" "image" opts;
+      reason = optVal "reason" "removed" opts;
+      case readSeedHex (optVal "key" "" opts) of
+        Err why -> PR.fail 1 "ip tombstone: {why}"
+      | Ok seedHex -> (case Crypto.publicKeyHex seedHex of
+          Err why -> PR.fail 1 "ip tombstone: {why}"
+        | Ok pubHex ->
+            rec = Log.RecTombstone { target = target, kind = kind, pubkey = pubHex, reason = reason, ts = C.now Unit };
+            case Log.signRecord seedHex rec of
+              Err why -> PR.fail 1 "ip tombstone: {why}"
+            | Ok sr -> (case Log.appendRecord Nil root sr of
+                Err why -> PR.fail 1 "ip tombstone: {why}"
+              | Ok _ -> print "tombstoned {kind} {target}")).
+
+# ---- ip sweep ----------------------------------------------------------------
+
+sweepCommand : List (String, String) -> List String -> Unit .
+sweepCommand opts operands =
+  if operands != Nil then PR.fail 2 "ip sweep takes no operands\n{usage}"
+  else
+    root = optVal "root" "data" opts;
+    dryRun = hasOpt "dry-run" opts;
+    case (Store.open root, loadOperators opts) of
+      (Err why, _) -> PR.fail 1 "ip sweep: {why}"
+    | (_, Err why) -> PR.fail 1 "ip sweep: {why}"
+    | (Ok st, Ok operators) -> (case Log.loadCatalogue operators root of
+        Err why -> PR.fail 1 "ip sweep: {why}"
+      | Ok cat ->
+          refs = Log.referencedHashes cat;
+          case Store.sweep st refs dryRun of
+            Err why -> PR.fail 1 "ip sweep: {why}"
+          | Ok removed ->
+              verb = if dryRun then "would remove" else "removed";
+              print "{verb} {L.length removed} unreferenced object(s) ({L.length refs} referenced)").

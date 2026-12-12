@@ -1,0 +1,195 @@
+# store.fpr -- the content-addressed object store.
+#
+# Every object is stored at <root>/objects/<h[0..2]>/<h>, where <h> is the
+# lower-case hex SHA-256 of its bytes. Writes stream through a temporary file
+# in <root>/tmp/, verify SHA-256, and atomically rename into place.
+
+F = use "std/file".
+ST = use "std/stream".
+D = use "std/digest".
+P = use "std/path".
+S = use "std/string".
+L = use "std/list".
+O = use "std/option".
+M = use "std/sortedmap".
+
+Store = Type (Store String).
+
+open : String -> Result Store String .
+open root =
+  case F.create (P.join root "objects") of
+    Err why -> Err "store: cannot create objects dir: {why}"
+  | Ok _ -> (case F.create (P.join root "tmp") of
+      Err why -> Err "store: cannot create tmp dir: {why}"
+    | Ok _ -> Ok (Store root)).
+
+rootOf : Store -> String .
+rootOf s = case s of Store r -> r.
+
+validHash : String -> Bool .
+validHash h = strlen h == 64 and S.allChars isLowerHex h.
+
+isLowerHex : Int -> Bool .
+isLowerHex c = (c >= 48 and c <= 57) or (c >= 97 and c <= 102).
+
+objectPath : Store -> String -> String .
+objectPath s h = P.join (P.join (P.join (rootOf s) "objects") (S.left 2 h)) h.
+
+has : Store -> String -> Bool .
+has s h = validHash h and F.exists (objectPath s h).
+
+sizeOf : Store -> String -> O.Option Int .
+sizeOf s h =
+  if not (validHash h) then O.None
+  else case F.info (objectPath s h) of
+    Ok i -> if i.kind == "file" then O.Some i.size else O.None
+  | Err _ -> O.None.
+
+firstBytes : Store -> String -> Int -> O.Option String .
+firstBytes s h n =
+  if not (validHash h) then O.None
+  else case F.withOpen (objectPath s h) "r" (fn st -> ST.read n st) of
+    Ok b -> O.Some b
+  | Err _ -> O.None.
+
+putBytes : Store -> O.Option String -> String -> Result String String .
+putBytes s expect bytes =
+  case checkExpect expect of
+    Err why -> Err why
+  | Ok _ ->
+      h = D.sha256 bytes;
+      case checkMatch expect h of
+        Err why -> Err why
+      | Ok _ -> commitBytes s h bytes.
+
+commitBytes : Store -> String -> String -> Result String String .
+commitBytes s h bytes =
+  if F.exists (objectPath s h) then
+    case verify s h of
+      Ok _ -> Ok h
+    | Err why -> Err "existing object {h} is damaged: {why}"
+  else
+    tmp = tempPath s;
+    case F.writeText tmp bytes of
+      Err why -> Err "write temp: {why}"
+    | Ok _ -> moveIntoPlace s h tmp.
+
+putFile : Store -> O.Option String -> String -> Result String String .
+putFile s expect srcPath =
+  case checkExpect expect of
+    Err why -> Err why
+  | Ok _ ->
+      tmp = tempPath s;
+      case copyAndHash srcPath tmp of
+        Err why -> _ = F.remove tmp; Err why
+      | Ok h -> (case checkMatch expect h of
+          Err why -> _ = F.remove tmp; Err why
+        | Ok _ ->
+            if F.exists (objectPath s h) then
+              _ = F.remove tmp;
+              case verify s h of
+                Ok _ -> Ok h
+              | Err why -> Err "existing object {h} is damaged: {why}"
+            else moveIntoPlace s h tmp).
+
+checkExpect : O.Option String -> Result Unit String .
+checkExpect expect = case expect of
+    O.None -> Ok Unit
+  | O.Some h -> if validHash h then Ok Unit else Err "expected hash \"{h}\" is not 64 lower-case hex digits".
+
+checkMatch : O.Option String -> String -> Result Unit String .
+checkMatch expect actual = case expect of
+    O.None -> Ok Unit
+  | O.Some want -> if want == actual then Ok Unit else Err "hash mismatch: expected {want}, got {actual}".
+
+tempPath : Store -> String .
+tempPath s = P.join (P.join (rootOf s) "tmp") "put-{Sys.timeUs Unit}-{myself 0}.tmp".
+
+moveIntoPlace : Store -> String -> String -> Result String String .
+moveIntoPlace s h tmp =
+  dst = objectPath s h;
+  shard = P.join (P.join (rootOf s) "objects") (S.left 2 h);
+  case F.create shard of
+    Err why -> _ = F.remove tmp; Err "mkdir shard: {why}"
+  | Ok _ -> (case F.rename tmp dst of
+      Ok _ -> Ok h
+    | Err why -> _ = F.remove tmp; Err "rename into store: {why}").
+
+# Stream a file to tmp in 64 KiB chunks while hashing with SHA-256.
+copyAndHash : String -> String -> Result String String .
+copyAndHash srcPath tmpPath =
+  case F.open srcPath "r" of
+    Err why -> Err "open {srcPath}: {why}"
+  | Ok src -> (case F.open tmpPath "w" of
+      Err why -> _ = ST.close src; Err "open {tmpPath}: {why}"
+    | Ok dst ->
+        res = pumpCopy src dst D.init;
+        _ = ST.close src;
+        _ = ST.close dst;
+        res).
+
+pumpCopy src dst st =
+  final = Sys.loop (st, Ok "") (fn state -> case state of (h, _) ->
+    case ST.read 65536 src of
+      Err why -> (False, (h, Err "read: {why}"))
+    | Ok chunk ->
+        if strlen chunk == 0 then (False, (h, Ok (D.finish h)))
+        else case ST.write chunk dst of
+          Err why -> (False, (h, Err "write: {why}"))
+        | Ok _ -> (True, (D.update chunk h, Ok "")));
+  case final of (_, res) -> res.
+
+verify : Store -> String -> Result Unit String .
+verify s h =
+  if not (validHash h) then Err "invalid hash: {h}"
+  else
+    path = objectPath s h;
+    case D.sha256File path of
+      Err why -> Err "{h}: {why}"
+    | Ok actual ->
+        if actual == h then Ok Unit
+        else Err "{h}: hash mismatch (actual {actual})".
+
+names : Store -> Result (List String) String .
+names s =
+  objDir = P.join (rootOf s) "objects";
+  case F.list objDir of
+    Err why -> Err "list objects: {why}"
+  | Ok shards ->
+      all = L.fold (fn acc shard -> case acc of
+          Err why -> Err why
+        | Ok found ->
+            shardPath = P.join objDir shard;
+            case F.info shardPath of
+              Err _ -> Ok found
+            | Ok info ->
+                if info.kind != "dir" then Ok found
+                else case F.list shardPath of
+                  Err why -> Err "list shard {shard}: {why}"
+                | Ok files ->
+                    valid = L.filter validHash files;
+                    Ok (L.append valid found)) (Ok Nil) shards;
+      case all of
+        Err why -> Err why
+      | Ok xs -> Ok (L.sortWith S.compare xs).
+
+# Offline garbage collection: remove objects not in the referenced list.
+# When dryRun is True, returns the unreferenced hashes without deleting them.
+sweep : Store -> List String -> Bool -> Result (List String) String .
+sweep s referenced dryRun =
+  case names s of
+    Err why -> Err why
+  | Ok all ->
+      refMap = M.fromList S.compare (L.map (fn h -> (h, True)) referenced);
+      unreferenced = L.filter (fn h -> not (M.member h refMap)) all;
+      if dryRun then Ok unreferenced
+      else
+        res = L.fold (fn acc h -> case acc of
+            Err why -> Err why
+          | Ok removed ->
+              case F.remove (objectPath s h) of
+                Ok _ -> Ok (h :: removed)
+              | Err why -> Err "remove {h}: {why}") (Ok Nil) unreferenced;
+        case res of
+          Err why -> Err why
+        | Ok removed -> Ok (L.reverse removed).

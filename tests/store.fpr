@@ -1,0 +1,71 @@
+# tests/store.fpr -- object store unit tests (putBytes, putFile, verify, names, sweep).
+Store = use "../src/store".
+Test = use "std/test".
+F = use "std/file".
+D = use "std/digest".
+O = use "std/option".
+S = use "std/string".
+L = use "std/list".
+
+helloHash = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824".
+
+okOr : a -> Result a String -> a .
+okOr d r = case r of Ok v -> v | Err _ -> d.
+
+isErr : Result a String -> Bool .
+isErr r = case r of Ok _ -> False | Err _ -> True.
+
+errText : Result a String -> String .
+errText r = case r of Ok _ -> "" | Err why -> why.
+
+allBytes = strJoin "" (L.map chr (L.range 0 255)).
+
+main =
+  dir = "build/test-store-{Sys.timeUs Unit}";
+  s = case Store.open dir of Ok st -> st | Err why -> error why;
+  first = Store.putBytes s O.None "hello";
+  firstBack = case first of Ok h -> F.readBytes (Store.objectPath s h) | Err why -> Err why;
+  again = Store.putBytes s O.None "hello";
+  wrong = Store.putBytes s (O.Some helloHash) "hellO";
+  wrongName = Store.putBytes s (O.Some "ABC") "hello";
+  right = Store.putBytes s (O.Some helloHash) "hello";
+  binary = Store.putBytes s O.None allBytes;
+  binaryHash = okOr "" binary;
+  binaryBack = F.readBytes (Store.objectPath s binaryHash);
+  bigText = strJoin "" (L.map (fn i -> "line {i} of streamed image blob test\n") (L.range 1 4000));
+  bigPath = "{dir}/big.bin";
+  _ = F.writeText bigPath bigText;
+  big = Store.putFile s O.None bigPath;
+  bigHash = okOr "" big;
+  bigWrong = Store.putFile s (O.Some helloHash) bigPath;
+  verified = Store.verify s helloHash;
+  # sweep dry-run and actual sweep: keep only helloHash
+  drySweep = okOr Nil (Store.sweep s [helloHash] True);
+  realSweep = okOr Nil (Store.sweep s [helloHash] False);
+  afterSweep = okOr Nil (Store.names s);
+  # damage object in place
+  _ = F.writeText (Store.objectPath s helloHash) "hell";
+  damaged = Store.verify s helloHash;
+  rewrite = Store.putBytes s O.None "hello";
+  leftovers = okOr ["?"] (F.list "{dir}/tmp");
+  _ = F.removeAll dir;
+  Test.run [
+    Test.equal "name is SHA-256 of bytes" (Ok helloHash) first,
+    Test.equal "object holds exact bytes" (Ok "hello") firstBack,
+    Test.equal "idempotent re-put returns same hash" (Ok helloHash) again,
+    Test.that "mismatched expected hash is refused" (isErr wrong),
+    Test.that "non-hash expected name is refused" (isErr wrongName),
+    Test.equal "matching expected hash succeeds" (Ok helloHash) right,
+    Test.equal "all 256 byte values survive store" (Ok allBytes) binaryBack,
+    Test.equal "streamed putFile matches SHA-256" (Ok (D.sha256 bigText)) big,
+    Test.that "streamed putFile refuses mismatched expected hash" (isErr bigWrong),
+    Test.equal "verify passes intact object" (Ok Unit) verified,
+    Test.equal "sweep dry-run lists unreferenced objects" (L.sortWith S.compare [binaryHash, bigHash]) drySweep,
+    Test.equal "sweep removes unreferenced objects" (L.sortWith S.compare [binaryHash, bigHash]) realSweep,
+    Test.equal "only referenced object remains after sweep" [helloHash] afterSweep,
+    Test.that "verify catches damaged object" (isErr damaged),
+    Test.that "re-put catches damaged object" (isErr rewrite and S.contains "damaged" (errText rewrite)),
+    Test.equal "no temp files left behind" Nil leftovers,
+    Test.that "validHash accepts 64 lowercase hex" (Store.validHash helloHash),
+    Test.that "validHash rejects uppercase" (not (Store.validHash (S.toUpper helloHash))),
+    Test.that "has rejects path traversal" (not (Store.has s "../store.fpr"))].

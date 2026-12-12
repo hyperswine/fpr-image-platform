@@ -1,0 +1,75 @@
+profile extbase.
+# tests/routes.fpr -- URL routing, HTTP status codes, titles, and std/ui view rendering tests.
+App = use "../src/app".
+Log = use "../src/log".
+Crypto = use "../src/crypto".
+Test = use "std/test".
+D = use "std/digest".
+G = use "std/view".
+S = use "std/string".
+O = use "std/option".
+
+mustOk : String -> Result a String -> a .
+mustOk label r = case r of Ok v -> v | Err why -> error "{label}: {why}".
+
+renderedHtml : G.Node -> String .
+renderedHtml node = case G.renderStyled node of (statics, _) -> strJoin "" statics.
+
+main =
+  seedHex = D.sha256 "routes-test-seed";
+  pubHex = mustOk "pub" (Crypto.publicKeyHex seedHex);
+  h = D.sha256 "sample-image-bytes";
+  v = { hash = h, width = 640, height = 480, bytes = 2048, mime = "image/png" };
+
+  regRec = mustOk "reg" (Log.signRecord seedHex (Log.RecRegister { handle = "jason", pubkey = pubHex, bio = "", ts = 10 }));
+  pubRec = mustOk "pub" (Log.signRecord seedHex (Log.RecPublish {
+    id = "sunset1", rev = 1, prev = "", pubkey = pubHex, title = "Harbour Sunset",
+    description = "Golden hour", tags = ["sky", "sydney"], visibility = "public",
+    mime = "image/png", ext = "png", width = 640, height = 480,
+    thumb = v, preview = O.None, full = v, ts = 20 }));
+  albRec = mustOk "alb" (Log.signRecord seedHex (Log.RecPublishAlbum {
+    id = "trip1", pubkey = pubHex, title = "Weekend Walk", description = "",
+    tags = ["sydney"], visibility = "public", cover = "sunset1", items = ["sunset1"], ts = 30 }));
+  tombRec = mustOk "tomb" (Log.signRecord seedHex (Log.RecTombstone {
+    target = "sunset1", kind = "image", pubkey = pubHex, reason = "removed", ts = 40 }));
+
+  cat1 = mustOk "a1" (Log.applyRecord [pubHex] Log.emptyCatalogue regRec);
+  cat2 = mustOk "a2" (Log.applyRecord [pubHex] cat1 pubRec);
+  cat3 = mustOk "a3" (Log.applyRecord [pubHex] cat2 albRec);
+  catGone = mustOk "a4" (Log.applyRecord [pubHex] cat3 tombRec);
+
+  pGallery = { route = App.parseRoute "/?sort=oldest&page=2&per_page=12", cat = cat3 };
+  pImage = { route = App.parseRoute "/i/sunset1", cat = cat3 };
+  pImageRev = { route = App.parseRoute "/i/sunset1/v/1", cat = cat3 };
+  pImageBadRev = { route = App.parseRoute "/i/sunset1/v/9", cat = cat3 };
+  pImageGone = { route = App.parseRoute "/i/sunset1", cat = catGone };
+  pMissing = { route = App.parseRoute "/i/nope", cat = cat3 };
+  pAlbum = { route = App.parseRoute "/a/trip1", cat = cat3 };
+  pTag = { route = App.parseRoute "/tag/sydney", cat = cat3 };
+  pHandle = { route = App.parseRoute "/@jason", cat = cat3 };
+  pBadHandle = { route = App.parseRoute "/@nobody", cat = cat3 };
+
+  galleryHtml = renderedHtml (App.viewTree { route = App.parseRoute "/", cat = cat3 });
+  viewerHtml = renderedHtml (App.viewTree pImage);
+  albumHtml = renderedHtml (App.viewTree pAlbum);
+
+  Test.run [
+    Test.equal "parseRoute parses sort/page/per_page" (App.GalleryRoute "oldest" 2 12) pGallery.route,
+    Test.equal "parseRoute parses /i/<id>" (App.ImageRoute "sunset1" O.None) pImage.route,
+    Test.equal "parseRoute parses /i/<id>/v/<rev>" (App.ImageRoute "sunset1" (O.Some 1)) pImageRev.route,
+    Test.equal "parseRoute parses /a/<album>" (App.AlbumRoute "trip1") pAlbum.route,
+    Test.equal "parseRoute parses /tag/<tag>" (App.TagRoute "sydney" "latest" 1 24) pTag.route,
+    Test.equal "parseRoute parses /@<handle>" (App.HandleRoute "jason" "latest" 1 24) pHandle.route,
+    Test.equal "gallery status is 200" 200 (App.pageStatus pGallery),
+    Test.equal "existing image status is 200" 200 (App.pageStatus pImage),
+    Test.equal "existing revision status is 200" 200 (App.pageStatus pImageRev),
+    Test.equal "missing revision status is 404" 404 (App.pageStatus pImageBadRev),
+    Test.equal "tombstoned image status is 410" 410 (App.pageStatus pImageGone),
+    Test.equal "missing image status is 404" 404 (App.pageStatus pMissing),
+    Test.equal "existing album status is 200" 200 (App.pageStatus pAlbum),
+    Test.equal "existing handle status is 200" 200 (App.pageStatus pHandle),
+    Test.equal "missing handle status is 404" 404 (App.pageStatus pBadHandle),
+    Test.that "image title includes image name" (S.contains "Harbour Sunset" (App.pageTitle pImage)),
+    Test.that "gallery HTML renders album card and link" (S.contains "Weekend Walk" galleryHtml and S.contains "/a/trip1" galleryHtml),
+    Test.that "viewer HTML renders Media.image and direct /f/ link" (S.contains "/o/{h}" viewerHtml and S.contains "/f/sunset1.png" viewerHtml),
+    Test.that "album HTML renders member image link" (S.contains "/i/sunset1" albumHtml)].

@@ -1,0 +1,311 @@
+# http_handlers.fpr -- prefix route handlers for Live.serveRoutedStatus.
+#
+# Handles:
+#   /health               200 ok\n
+#   /o/<hash>             immutable content-addressed blob serving (ETag, 304, CORS, 64 KiB streaming)
+#   /f/<id>.<ext>         direct full-image endpoint (410 Gone if tombstoned, 404 if missing)
+#   /t/<id>               direct thumbnail endpoint (410 Gone if tombstoned, 404 if missing)
+#   /upload/...           operator-key upload protocol (begin, have, PUT /upload/<sid>/<hash>, commit)
+
+Store = use "store".
+Img = use "image_header".
+Log = use "log".
+Crypto = use "crypto".
+H = use "std/http".
+ST = use "std/stream".
+F = use "std/file".
+J = use "std/json".
+S = use "std/string".
+L = use "std/list".
+O = use "std/option".
+P = use "std/path".
+C = use "std/clock".
+
+HandlerCfg = Record {
+  root : String,
+  operators : List String,
+  maxBodyBytes : Int
+}.
+
+# Build the list of (prefix, handler) pairs for Live.routedDefaults.handlers
+makeHandlers : HandlerCfg -> List (String, ST.Reader -> ST.Stream -> String -> O.Option ST.Reader) .
+makeHandlers cfg = [
+  ("/health", handleHealth),
+  ("/o/", handleObject cfg),
+  ("/f/", handleFull cfg),
+  ("/t/", handleThumb cfg),
+  ("/upload/", handleUpload cfg)].
+
+# ---- response writing helpers ------------------------------------------------
+
+writeResp : ST.Stream -> Int -> List (String, String) -> String -> Unit .
+writeResp conn status headers body =
+  head = strJoin "" [
+    "HTTP/1.1 ", str status, " ", statusReason status, "\r\n",
+    H.renderHeaders headers,
+    "content-length: ", str (strlen body), "\r\n",
+    "connection: close\r\n\r\n"];
+  _ = ST.write (strcat head body) conn;
+  Unit.
+
+writeText : ST.Stream -> Int -> String -> Unit .
+writeText conn status msg =
+  writeResp conn status [
+    ("content-type", "text/plain; charset=utf-8"),
+    ("cache-control", "no-store"),
+    ("x-content-type-options", "nosniff")] msg.
+
+writeJson : ST.Stream -> Int -> J.Value -> Unit .
+writeJson conn status val =
+  writeResp conn status [
+    ("content-type", "application/json"),
+    ("cache-control", "no-store"),
+    ("x-content-type-options", "nosniff")] (J.render val).
+
+statusReason : Int -> String .
+statusReason code =
+  if code == 410 then "Gone"
+  else H.reason code.
+
+# Stream an object file from disk in 64 KiB chunks.
+streamObject : ST.Stream -> String -> Int -> String -> String -> String -> Bool -> Unit .
+streamObject conn path size mime hash cacheControl isHead =
+  headers = [
+    ("content-type", mime),
+    ("etag", "\"{hash}\""),
+    ("cache-control", cacheControl),
+    ("access-control-allow-origin", "*"),
+    ("x-content-type-options", "nosniff"),
+    ("content-length", str size),
+    ("connection", "close")];
+  head = strJoin "" ["HTTP/1.1 200 OK\r\n", H.renderHeaders headers, "\r\n"];
+  if isHead then
+    _ = ST.write head conn; Unit
+  else
+    case F.open path "r" of
+      Err why -> writeText conn 500 "cannot open object: {why}\n"
+    | Ok src ->
+        _ = pumpToConn src conn head size;
+        _ = ST.close src;
+        Unit.
+
+pumpToConn : ST.Stream -> ST.Stream -> String -> Int -> Unit .
+pumpToConn src conn head total =
+  _ = Sys.loop (total, head) (fn st -> case st of (left, pending) ->
+    if left <= 0 then
+      _ = (if pending == "" then Ok Unit else ST.write pending conn);
+      (False, (0, ""))
+    else case ST.read (if left < 65536 then left else 65536) src of
+        Err _ -> (False, (left, ""))
+      | Ok chunk ->
+          if strlen chunk == 0 then (False, (left, ""))
+          else case ST.write (strcat pending chunk) conn of
+            Err _ -> (False, (left, ""))
+          | Ok _ -> (True, (left - strlen chunk, "")));
+  Unit.
+
+etagMatches : String -> List (String, String) -> Bool .
+etagMatches hash headers =
+  case H.header "if-none-match" { headers = headers } of
+    O.None -> False
+  | O.Some v ->
+      trimmed = S.trim v;
+      trimmed == "*" or trimmed == "\"{hash}\"" or trimmed == "W/\"{hash}\"".
+
+# ---- /health -----------------------------------------------------------------
+
+handleHealth : ST.Reader -> ST.Stream -> String -> O.Option ST.Reader .
+handleHealth rd conn _ =
+  case H.nextRequest H.limits rd of
+    (Err why, _) -> _ = writeText conn (H.refusedStatus why) "bad request: {why}\n"; O.None
+  | (Ok req, _) ->
+      _ = if req.method == "GET" or req.method == "HEAD" then
+            writeResp conn 200 [("content-type", "text/plain; charset=utf-8")] (if req.method == "HEAD" then "" else "ok\n")
+          else writeText conn 405 "method not allowed\n";
+      O.None.
+
+# ---- /o/<hash> ---------------------------------------------------------------
+
+handleObject : HandlerCfg -> ST.Reader -> ST.Stream -> String -> O.Option ST.Reader .
+handleObject cfg rd conn _ =
+  case H.nextRequest H.limits rd of
+    (Err why, _) -> _ = writeText conn (H.refusedStatus why) "bad request: {why}\n"; O.None
+  | (Ok req, _) ->
+      _ = serveObjectReq cfg conn req;
+      O.None.
+
+serveObjectReq : HandlerCfg -> ST.Stream -> { method : String, path : String, query : String, headers : List (String, String), body : String } -> Unit .
+serveObjectReq cfg conn req =
+  if req.method == "OPTIONS" then
+    writeResp conn 204 [
+      ("access-control-allow-origin", "*"),
+      ("access-control-allow-methods", "GET, HEAD, OPTIONS"),
+      ("access-control-max-age", "86400")] ""
+  else if req.method != "GET" and req.method != "HEAD" then
+    writeText conn 405 "method not allowed\n"
+  else if strlen req.query > 0 then
+    writeText conn 400 "an object URL has no query string\n"
+  else
+    h = S.dropLeft 3 req.path;
+    if not (Store.validHash h) then writeText conn 404 "not found\n"
+    else
+      st = Store.Store cfg.root;
+      case (Store.sizeOf st h, Store.firstBytes st h 16) of
+        (O.Some size, O.Some headBytes) ->
+          if etagMatches h req.headers then
+            writeResp conn 304 [
+              ("etag", "\"{h}\""),
+              ("cache-control", "public, max-age=31536000, immutable"),
+              ("access-control-allow-origin", "*")] ""
+          else
+            mime = Img.sniffMime headBytes;
+            streamObject conn (Store.objectPath st h) size mime h "public, max-age=31536000, immutable" (req.method == "HEAD")
+      | _ -> writeText conn 404 "not found\n".
+
+# ---- /f/<id>.<ext> and /t/<id> -----------------------------------------------
+
+handleFull : HandlerCfg -> ST.Reader -> ST.Stream -> String -> O.Option ST.Reader .
+handleFull cfg rd conn _ =
+  case H.nextRequest H.limits rd of
+    (Err why, _) -> _ = writeText conn (H.refusedStatus why) "bad request: {why}\n"; O.None
+  | (Ok req, _) ->
+      _ = serveDirectImage cfg conn req True;
+      O.None.
+
+handleThumb : HandlerCfg -> ST.Reader -> ST.Stream -> String -> O.Option ST.Reader .
+handleThumb cfg rd conn _ =
+  case H.nextRequest H.limits rd of
+    (Err why, _) -> _ = writeText conn (H.refusedStatus why) "bad request: {why}\n"; O.None
+  | (Ok req, _) ->
+      _ = serveDirectImage cfg conn req False;
+      O.None.
+
+extractImageId : String -> String .
+extractImageId raw =
+  # strip leading /f/ or /t/ and optional .ext
+  part = S.dropLeft 3 raw;
+  case S.indexOf "." part of
+    O.Some i -> S.left i part
+  | O.None -> part.
+
+serveDirectImage : HandlerCfg -> ST.Stream -> { method : String, path : String, query : String, headers : List (String, String), body : String } -> Bool -> Unit .
+serveDirectImage cfg conn req wantFull =
+  if req.method != "GET" and req.method != "HEAD" then
+    writeText conn 405 "method not allowed\n"
+  else
+    id = extractImageId req.path;
+    if not (Log.validId id) then writeText conn 404 "not found\n"
+    else case Log.loadCatalogue cfg.operators cfg.root of
+      Err why -> writeText conn 500 "catalogue error: {why}\n"
+    | Ok cat ->
+        if Log.isTombstoned cat id then
+          writeText conn 410 "image {id} has been removed\n"
+        else case Log.getImage cat id of
+          O.None -> writeText conn 404 "not found\n"
+        | O.Some entry ->
+            variant = if wantFull then entry.latest.full else entry.latest.thumb;
+            st = Store.Store cfg.root;
+            case Store.sizeOf st variant.hash of
+              O.None -> writeText conn 404 "object missing\n"
+            | O.Some size ->
+                if etagMatches variant.hash req.headers then
+                  writeResp conn 304 [
+                    ("etag", "\"{variant.hash}\""),
+                    ("cache-control", "public, max-age=300"),
+                    ("access-control-allow-origin", "*")] ""
+                else
+                  streamObject conn (Store.objectPath st variant.hash) size variant.mime variant.hash "public, max-age=300" (req.method == "HEAD").
+
+# ---- /upload/ (operator-key upload protocol) ---------------------------------
+#   POST /upload/begin              {"pubkey":"<hex>","hashes":["<h>",...]} -> {"session":"<id>","missing":[...]}
+#   POST /upload/have               {"hashes":["<h>",...]}                  -> {"have":[...],"missing":[...]}
+#   PUT  /upload/<session>/<hash>   raw image bytes (verified SHA-256 + ImageHeader) -> {"hash":"<h>","width":...,"height":...,"mime":...,"bytes":...}
+#   POST /upload/commit             {"v":"ip/record/v1","payload":{...},"sig":"<hex>"} -> {"ok":true,"records":N}
+
+handleUpload : HandlerCfg -> ST.Reader -> ST.Stream -> String -> O.Option ST.Reader .
+handleUpload cfg rd conn _ =
+  lim = { header = 65536, body = cfg.maxBodyBytes, readMs = 30000 };
+  case H.nextRequest lim rd of
+    (Err why, _) -> _ = writeText conn (H.refusedStatus why) "bad request: {why}\n"; O.None
+  | (Ok req, _) ->
+      _ = dispatchUpload cfg conn req;
+      O.None.
+
+dispatchUpload : HandlerCfg -> ST.Stream -> { method : String, path : String, query : String, headers : List (String, String), body : String } -> Unit .
+dispatchUpload cfg conn req =
+  if req.method == "POST" and req.path == "/upload/begin" then uploadBegin cfg conn req
+  else if req.method == "POST" and req.path == "/upload/have" then uploadHave cfg conn req
+  else if req.method == "POST" and req.path == "/upload/commit" then uploadCommit cfg conn req
+  else if req.method == "PUT" and S.startsWith "/upload/" req.path then uploadPut cfg conn req
+  else writeText conn 404 "unknown upload endpoint\n".
+
+isAuthorizedOperator : HandlerCfg -> String -> Bool .
+isAuthorizedOperator cfg pub =
+  cfg.operators == Nil or L.member pub cfg.operators.
+
+uploadBegin : HandlerCfg -> ST.Stream -> { method : String, path : String, query : String, headers : List (String, String), body : String } -> Unit .
+uploadBegin cfg conn req =
+  case J.parse req.body of
+    Err why -> writeText conn 400 "invalid json: {why}\n"
+  | Ok v ->
+      pub = J.stringOr "" "pubkey" v;
+      if strlen pub == 0 or not (isAuthorizedOperator cfg pub) then
+        writeText conn 403 "uploader key is not allowlisted\n"
+      else
+        hashes = J.stringListField "hashes" v;
+        st = Store.Store cfg.root;
+        missing = L.filter (fn h -> Store.validHash h and not (Store.has st h)) hashes;
+        sid = "up-{C.now Unit}-{Sys.timeUs Unit}";
+        writeJson conn 200 (J.object [("missing", J.strings missing), ("session", J.Text sid)]).
+
+uploadHave : HandlerCfg -> ST.Stream -> { method : String, path : String, query : String, headers : List (String, String), body : String } -> Unit .
+uploadHave cfg conn req =
+  case J.parse req.body of
+    Err why -> writeText conn 400 "invalid json: {why}\n"
+  | Ok v ->
+      hashes = J.stringListField "hashes" v;
+      st = Store.Store cfg.root;
+      have = L.filter (fn h -> Store.has st h) hashes;
+      missing = L.filter (fn h -> Store.validHash h and not (Store.has st h)) hashes;
+      writeJson conn 200 (J.object [("have", J.strings have), ("missing", J.strings missing)]).
+
+uploadPut : HandlerCfg -> ST.Stream -> { method : String, path : String, query : String, headers : List (String, String), body : String } -> Unit .
+uploadPut cfg conn req =
+  # /upload/<session>/<hash>
+  rest = S.dropLeft 8 req.path;
+  parts = S.split "/" rest;
+  case parts of
+    Nil -> writeText conn 400 "expected PUT /upload/<session>/<hash>\n"
+  | _ :: tail -> (case tail of
+      Nil -> writeText conn 400 "expected PUT /upload/<session>/<hash>\n"
+    | hash :: extra -> (case extra of
+        _ :: _ -> writeText conn 400 "expected PUT /upload/<session>/<hash>\n"
+      | Nil ->
+          if not (Store.validHash hash) then writeText conn 400 "invalid target hash\n"
+          else case Img.validate req.body of
+            Err why -> writeText conn 400 "invalid image: {why}\n"
+          | Ok info -> (case Store.open cfg.root of
+              Err why -> writeText conn 500 "store error: {why}\n"
+            | Ok st -> (case Store.putBytes st (O.Some hash) req.body of
+                Err why -> writeText conn 400 "{why}\n"
+              | Ok stored ->
+                  writeJson conn 200 (J.object [
+                    ("bytes", J.Integer info.bytes),
+                    ("ext", J.Text info.ext),
+                    ("hash", J.Text stored),
+                    ("height", J.Integer info.height),
+                    ("mime", J.Text info.mime),
+                    ("width", J.Integer info.width)]))))).
+
+uploadCommit : HandlerCfg -> ST.Stream -> { method : String, path : String, query : String, headers : List (String, String), body : String } -> Unit .
+uploadCommit cfg conn req =
+  case Log.decodeSignedRecord req.body of
+    Err why -> writeText conn 400 "invalid record: {why}\n"
+  | Ok sr ->
+      pub = Log.pubkeyOf sr.payload;
+      if not (isAuthorizedOperator cfg pub) then
+        writeText conn 403 "signer key is not allowlisted\n"
+      else case Log.appendRecord cfg.operators cfg.root sr of
+        Err why -> writeText conn 400 "commit refused: {why}\n"
+      | Ok cat ->
+          writeJson conn 200 (J.object [("ok", J.Boolean True), ("records", J.Integer cat.recordCount)]).

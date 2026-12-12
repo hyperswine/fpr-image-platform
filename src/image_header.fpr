@@ -1,0 +1,232 @@
+# image_header.fpr -- strict bounded image header validator (PNG, JPEG, WebP).
+#
+# Checks magic bytes, parses dimensions and alpha, enforces size/dimension
+# bounds (<= 16384 px/side, <= 64 MP, <= 25 MiB), and rejects EXIF/GPS metadata
+# so every stored object is verified stripped before entering the catalogue.
+
+S = use "std/string".
+
+maxDimension = 16384.
+maxPixels = 64000000.
+maxBytes = 26214400.
+
+ImageInfo = Record {
+  format : String,
+  mime : String,
+  ext : String,
+  width : Int,
+  height : Int,
+  bytes : Int,
+  hasAlpha : Bool
+}.
+
+# Sniff MIME type from leading magic bytes (for /o/<hash> responses).
+sniffMime : String -> String .
+sniffMime head =
+  if isPngMagic head then "image/png"
+  else if isJpegMagic head then "image/jpeg"
+  else if isWebpMagic head then "image/webp"
+  else "application/octet-stream".
+
+isPngMagic : String -> Bool .
+isPngMagic b =
+  strlen b >= 8 and
+  charAt b 0 == 137 and charAt b 1 == 80 and charAt b 2 == 78 and charAt b 3 == 71 and
+  charAt b 4 == 13 and charAt b 5 == 10 and charAt b 6 == 26 and charAt b 7 == 10.
+
+isJpegMagic : String -> Bool .
+isJpegMagic b =
+  strlen b >= 3 and
+  charAt b 0 == 255 and charAt b 1 == 216 and charAt b 2 == 255.
+
+isWebpMagic : String -> Bool .
+isWebpMagic b =
+  strlen b >= 12 and
+  substr b 0 4 == "RIFF" and substr b 8 4 == "WEBP".
+
+# Big-endian and little-endian integer readers
+u16be : String -> Int -> Int .
+u16be b i = charAt b i * 256 + charAt b (i + 1).
+
+u32be : String -> Int -> Int .
+u32be b i =
+  ((charAt b i * 256 + charAt b (i + 1)) * 256 + charAt b (i + 2)) * 256 + charAt b (i + 3).
+
+u16le : String -> Int -> Int .
+u16le b i = charAt b i + charAt b (i + 1) * 256.
+
+u24le : String -> Int -> Int .
+u24le b i = charAt b i + charAt b (i + 1) * 256 + charAt b (i + 2) * 65536.
+
+u32le : String -> Int -> Int .
+u32le b i =
+  charAt b i + charAt b (i + 1) * 256 + charAt b (i + 2) * 65536 + charAt b (i + 3) * 16777216.
+
+checkBounds : String -> String -> String -> Int -> Int -> Int -> Bool -> Result ImageInfo String .
+checkBounds fmt mime ext w h nbytes alpha =
+  if w <= 0 or h <= 0 then Err "{fmt}: invalid dimensions {w}x{h}"
+  else if w > maxDimension or h > maxDimension then Err "{fmt}: dimensions {w}x{h} exceed {maxDimension}px limit"
+  else if w * h > maxPixels then Err "{fmt}: pixel count {w * h} exceeds {maxPixels} limit"
+  else if nbytes > maxBytes then Err "{fmt}: byte size {nbytes} exceeds {maxBytes} limit"
+  else Ok { format = fmt, mime = mime, ext = ext, width = w, height = h, bytes = nbytes, hasAlpha = alpha }.
+
+# Validate raw image bytes (PNG, JPEG, or WebP).
+validate : String -> Result ImageInfo String .
+validate bytes =
+  n = strlen bytes;
+  if n == 0 then Err "empty image"
+  else if n > maxBytes then Err "image size {n} exceeds {maxBytes} byte limit"
+  else if isPngMagic bytes then validatePng bytes n
+  else if isJpegMagic bytes then validateJpeg bytes n
+  else if isWebpMagic bytes then validateWebp bytes n
+  else Err "unsupported or unrecognized image format (expected PNG, JPEG, or WebP)".
+
+# ---- PNG ---------------------------------------------------------------------
+# Signature (8 bytes) + chunks: [len:4][type:4][data:len][crc:4].
+# First chunk must be IHDR (len 13): width(4), height(4), bitDepth(1), colorType(1).
+# Rejects any eXIf chunk.
+validatePng : String -> Int -> Result ImageInfo String .
+validatePng b n =
+  if n < 33 then Err "png: truncated header"
+  else
+    ihdrLen = u32be b 8;
+    ihdrType = substr b 12 4;
+    if ihdrType != "IHDR" or ihdrLen != 13 then Err "png: missing or malformed IHDR chunk"
+    else
+      w = u32be b 16;
+      h = u32be b 20;
+      colorType = charAt b 25;
+      hasAlpha = colorType == 4 or colorType == 6;
+      case scanPngChunks b n 33 4096 hasAlpha of
+        Err why -> Err why
+      | Ok alpha2 -> checkBounds "png" "image/png" "png" w h n alpha2.
+
+scanPngChunks : String -> Int -> Int -> (fuel : Int | measure fuel) -> Bool -> Result Bool String .
+scanPngChunks b n pos fuel alpha =
+  if pos >= n then Err "png: missing IEND chunk"
+  else if fuel <= 0 then Err "png: too many chunks"
+  else if pos + 12 > n then Err "png: truncated chunk header"
+  else
+    clen = u32be b pos;
+    ctype = substr b (pos + 4) 4;
+    nextPos = pos + 12 + clen;
+    if clen < 0 or nextPos > n then Err "png: chunk {ctype} overflows file"
+    else if ctype == "eXIf" then Err "png: EXIF metadata chunk is not allowed (strip metadata before upload)"
+    else if ctype == "IEND" then Ok alpha
+    else
+      alpha2 = if ctype == "tRNS" then True else alpha;
+      scanPngChunks b n nextPos (fuel - 1) alpha2.
+
+# ---- JPEG --------------------------------------------------------------------
+# Starts with SOI (FF D8). Walks marker segments until SOS (FF DA) or EOI (FF D9).
+# Extracts width/height from SOF0/SOF1/SOF2 (FF C0/C1/C2).
+# Rejects APP1 (FF E1) carrying Exif\0\0.
+validateJpeg : String -> Int -> Result ImageInfo String .
+validateJpeg b n =
+  if n < 4 then Err "jpeg: truncated file"
+  else scanJpeg b n 2 2048 0 0.
+
+scanJpeg : String -> Int -> Int -> (fuel : Int | measure fuel) -> Int -> Int -> Result ImageInfo String .
+scanJpeg b n pos fuel w h =
+  if fuel <= 0 then Err "jpeg: too many marker segments"
+  else if pos + 1 >= n then
+    if w > 0 and h > 0 then checkBounds "jpeg" "image/jpeg" "jpg" w h n False
+    else Err "jpeg: missing SOF frame header"
+  else if charAt b pos != 255 then Err "jpeg: expected marker prefix 0xFF at offset {pos}"
+  else
+    # skip fill 0xFF bytes
+    mpos = skipFF b n (pos + 1) 64;
+    if mpos >= n then Err "jpeg: truncated marker"
+    else
+      marker = charAt b mpos;
+      if marker == 217 or marker == 218 then
+        # EOI (D9) or SOS (DA): stop scanning metadata/frame headers
+        if w > 0 and h > 0 then checkBounds "jpeg" "image/jpeg" "jpg" w h n False
+        else Err "jpeg: reached image data before SOF header"
+      else if marker == 0 or (marker >= 208 and marker <= 215) or marker == 1 then
+        # standalone markers (RST0..7, TEM)
+        scanJpeg b n (mpos + 1) (fuel - 1) w h
+      else if mpos + 3 > n then Err "jpeg: truncated segment length"
+      else
+        segLen = u16be b (mpos + 1);
+        segStart = mpos + 3;
+        nextPos = mpos + 1 + segLen;
+        if segLen < 2 or nextPos > n then Err "jpeg: segment length overflows file"
+        else if marker == 225 and segLen >= 8 and substr b segStart 6 == "Exif\0\0" then
+          Err "jpeg: EXIF metadata segment is not allowed (strip metadata before upload)"
+        else if isSofMarker marker then
+          if segLen < 8 then Err "jpeg: truncated SOF segment"
+          else
+            nh = u16be b (segStart + 1);
+            nw = u16be b (segStart + 3);
+            scanJpeg b n nextPos (fuel - 1) nw nh
+        else scanJpeg b n nextPos (fuel - 1) w h.
+
+skipFF : String -> Int -> Int -> (fuel : Int | measure fuel) -> Int .
+skipFF b n pos fuel =
+  if fuel <= 0 then pos
+  else if pos >= n then pos
+  else if charAt b pos == 255 then skipFF b n (pos + 1) (fuel - 1)
+  else pos.
+
+isSofMarker : Int -> Bool .
+isSofMarker m =
+  m == 192 or m == 193 or m == 194 or m == 195 or
+  m == 197 or m == 198 or m == 199 or
+  m == 201 or m == 202 or m == 203 or
+  m == 205 or m == 206 or m == 207.
+
+# ---- WebP --------------------------------------------------------------------
+# RIFF (4) + fileSize (4) + WEBP (4) + chunks: [fourcc:4][size:4][data:size + pad].
+# Handles VP8  (lossy), VP8L (lossless), VP8X (extended). Rejects EXIF chunk or flag.
+validateWebp : String -> Int -> Result ImageInfo String .
+validateWebp b n =
+  if n < 20 then Err "webp: truncated header"
+  else
+    riffSize = u32le b 4;
+    if riffSize + 8 > n then Err "webp: RIFF size exceeds file length"
+    else scanWebpChunks b (riffSize + 8) 12 256 0 0 False.
+
+scanWebpChunks : String -> Int -> Int -> (fuel : Int | measure fuel) -> Int -> Int -> Bool -> Result ImageInfo String .
+scanWebpChunks b limit pos fuel w h alpha =
+  if pos >= limit then
+    if w > 0 and h > 0 then checkBounds "webp" "image/webp" "webp" w h (strlen b) alpha
+    else Err "webp: missing VP8/VP8L/VP8X header"
+  else if fuel <= 0 then Err "webp: too many chunks"
+  else if pos + 8 > limit then Err "webp: truncated chunk header"
+  else
+    fourcc = substr b pos 4;
+    csize = u32le b (pos + 4);
+    dataStart = pos + 8;
+    padded = csize + (if band csize 1 == 1 then 1 else 0);
+    nextPos = dataStart + padded;
+    if csize < 0 or dataStart + csize > limit then Err "webp: chunk {fourcc} overflows RIFF container"
+    else if fourcc == "EXIF" then Err "webp: EXIF metadata chunk is not allowed (strip metadata before upload)"
+    else if fourcc == "VP8X" then
+      if csize < 10 then Err "webp: truncated VP8X chunk"
+      else
+        flags = charAt b dataStart;
+        if band flags 8 != 0 then Err "webp: VP8X EXIF flag is set (strip metadata before upload)"
+        else
+          nw = u24le b (dataStart + 4) + 1;
+          nh = u24le b (dataStart + 7) + 1;
+          hasA = band flags 16 != 0;
+          scanWebpChunks b limit nextPos (fuel - 1) nw nh (alpha or hasA)
+    else if fourcc == "VP8 " and w == 0 then
+      if csize < 10 then Err "webp: truncated VP8 chunk"
+      else if charAt b (dataStart + 3) != 157 or charAt b (dataStart + 4) != 1 or charAt b (dataStart + 5) != 42 then
+        Err "webp: invalid VP8 frame start code"
+      else
+        nw = band (u16le b (dataStart + 6)) 16383;
+        nh = band (u16le b (dataStart + 8)) 16383;
+        scanWebpChunks b limit nextPos (fuel - 1) nw nh alpha
+    else if fourcc == "VP8L" and w == 0 then
+      if csize < 5 then Err "webp: truncated VP8L chunk"
+      else if charAt b dataStart != 47 then Err "webp: invalid VP8L signature byte"
+      else
+        bits = u32le b (dataStart + 1);
+        nw = band bits 16383 + 1;
+        nh = band (BITSHIFTR bits 14) 16383 + 1;
+        hasA = band (BITSHIFTR bits 28) 1 == 1;
+        scanWebpChunks b limit nextPos (fuel - 1) nw nh (alpha or hasA)
+    else scanWebpChunks b limit nextPos (fuel - 1) w h alpha.

@@ -1,0 +1,17 @@
+# fpr.toml -- the image platform's origin, gallery, and CLI tools
+# (docs/2026-12-12-IMAGE-PLATFORM-PROPOSAL.md in the fprisc repo)
+manifest = 1
+
+[project]
+name = "fpr-image-platform"
+version = "0.1.0"
+kind = "service"
+entry = "src/main.fpr"
+
+[toolchain]
+fpr = "0.23.0-dev"
+
+[target]
+name = "host"
+
+[dependencies]

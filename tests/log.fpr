@@ -1,0 +1,110 @@
+# tests/log.fpr -- Ed25519 signing/verification, control log replay, revisions, albums, and tombstones.
+Crypto = use "../src/crypto".
+Log = use "../src/log".
+Test = use "std/test".
+F = use "std/file".
+D = use "std/digest".
+Enc = use "std/encoding".
+O = use "std/option".
+L = use "std/list".
+
+mustOk : String -> Result a String -> a .
+mustOk label r = case r of Ok v -> v | Err why -> error "{label}: {why}".
+
+isErr : Result a String -> Bool .
+isErr r = case r of Ok _ -> False | Err _ -> True.
+
+main =
+  dir = "build/test-log-{Sys.timeUs Unit}";
+  # Deterministic 32-byte test seeds
+  seed1Hex = D.sha256 "seed-operator-1";
+  seed2Hex = D.sha256 "seed-other-2";
+  pub1 = mustOk "pub1" (Crypto.publicKeyHex seed1Hex);
+  pub2 = mustOk "pub2" (Crypto.publicKeyHex seed2Hex);
+
+  # Basic Ed25519 sign/verify roundtrip
+  sig = mustOk "sig" (Crypto.signHex seed1Hex "hello ip/record/v1");
+  sigOk = Crypto.verifyHex pub1 "hello ip/record/v1" sig;
+  sigBadMsg = Crypto.verifyHex pub1 "tampered" sig;
+  sigBadKey = Crypto.verifyHex pub2 "hello ip/record/v1" sig;
+
+  h1 = D.sha256 "blob-1";
+  h2 = D.sha256 "blob-2";
+  h3 = D.sha256 "blob-3";
+  v1 = { hash = h1, width = 400, height = 300, bytes = 1200, mime = "image/png" };
+  v2 = { hash = h2, width = 800, height = 600, bytes = 4800, mime = "image/png" };
+  v3 = { hash = h3, width = 800, height = 600, bytes = 4900, mime = "image/png" };
+
+  # 1. Register handle
+  regRec = mustOk "sign reg" (Log.signRecord seed1Hex (Log.RecRegister { handle = "jason", pubkey = pub1, bio = "builder", ts = 100 }));
+  _ = mustOk "append reg" (Log.appendRecord [pub1] dir regRec);
+
+  # 2. Publish two images (img1 standalone, img2 in an album)
+  pubRec1 = mustOk "sign pub1" (Log.signRecord seed1Hex (Log.RecPublish {
+    id = "img1", rev = 1, prev = "", pubkey = pub1, title = "Sunset",
+    description = "Harbour", tags = ["sky", "sydney"], visibility = "public",
+    mime = "image/png", ext = "png", width = 800, height = 600,
+    thumb = v1, preview = O.None, full = v2, ts = 200 }));
+  _ = mustOk "append pub1" (Log.appendRecord [pub1] dir pubRec1);
+
+  pubRec2 = mustOk "sign pub2" (Log.signRecord seed1Hex (Log.RecPublish {
+    id = "img2", rev = 1, prev = "", pubkey = pub1, title = "Bridge",
+    description = "", tags = ["sydney"], visibility = "public",
+    mime = "image/png", ext = "png", width = 800, height = 600,
+    thumb = v1, preview = O.None, full = v2, ts = 210 }));
+  _ = mustOk "append pub2" (Log.appendRecord [pub1] dir pubRec2);
+
+  # 3. Revise img1 to rev 2
+  revRec1 = mustOk "sign rev1" (Log.signRecord seed1Hex (Log.RecRevise {
+    id = "img1", rev = 2, prev = h2, pubkey = pub1, title = "Sunset v2",
+    description = "Harbour edited", tags = ["sky", "sydney"], visibility = "public",
+    mime = "image/png", ext = "png", width = 800, height = 600,
+    thumb = v1, preview = O.None, full = v3, ts = 220 }));
+  _ = mustOk "append rev1" (Log.appendRecord [pub1] dir revRec1);
+
+  # 4. Unauthorized revision from pub2 must be rejected
+  unauthRev = mustOk "sign unauth" (Log.signRecord seed2Hex (Log.RecRevise {
+    id = "img1", rev = 3, prev = h3, pubkey = pub2, title = "Hijack",
+    description = "", tags = Nil, visibility = "public",
+    mime = "image/png", ext = "png", width = 800, height = 600,
+    thumb = v1, preview = O.None, full = v3, ts = 230 }));
+  unauthRes = Log.appendRecord [pub1] dir unauthRev;
+
+  # 5. Publish album containing img2 (so publicFeed has 2 items: img1 and alb1)
+  albRec = mustOk "sign alb" (Log.signRecord seed1Hex (Log.RecPublishAlbum {
+    id = "alb1", pubkey = pub1, title = "Sydney Walk", description = "Photos",
+    tags = ["sydney"], visibility = "public", cover = "img2", items = ["img2"], ts = 240 }));
+  _ = mustOk "append alb" (Log.appendRecord [pub1] dir albRec);
+
+  catBefore = mustOk "load before" (Log.loadCatalogue [pub1] dir);
+  feedBefore = Log.publicFeed catBefore False;
+  skyFeed = Log.tagFeed catBefore "sky" False;
+  refsBefore = Log.referencedHashes catBefore;
+
+  # 6. Tombstone img1
+  tombRec = mustOk "sign tomb" (Log.signRecord seed1Hex (Log.RecTombstone {
+    target = "img1", kind = "image", pubkey = pub1, reason = "deleted by user", ts = 250 }));
+  catAfter = mustOk "append tomb" (Log.appendRecord [pub1] dir tombRec);
+  refsAfter = Log.referencedHashes catAfter;
+
+  # 7. Tampered signature must fail verifyRecord
+  tampered = { pubRec1 | sig = D.sha256 "bad" + D.sha256 "sig" };
+  tamperedRes = Log.verifyRecord tampered;
+
+  _ = F.removeAll dir;
+  Test.run [
+    Test.that "Ed25519 sign + verify succeeds" sigOk,
+    Test.that "Ed25519 verify rejects modified message" (not sigBadMsg),
+    Test.that "Ed25519 verify rejects wrong public key" (not sigBadKey),
+    Test.that "unauthorized revision is rejected" (isErr unauthRes),
+    Test.that "tampered record signature is rejected" (isErr tamperedRes),
+    Test.equal "catalogue replays all 5 valid records" 5 catBefore.recordCount,
+    Test.equal "handle resolves for registered pubkey" "@jason" (Log.handleForPubkey catBefore pub1),
+    Test.equal "img1 latest rev is 2" (O.Some 2) (O.map (fn e -> e.latest.rev) (Log.getImage catBefore "img1")),
+    Test.equal "img1 rev 1 is still accessible" (O.Some "Sunset") (O.map (fn r -> r.title) (Log.getImageRev catBefore "img1" 1)),
+    Test.equal "publicFeed hides album member img2 and shows 2 cards (alb1, img1)" 2 (L.length feedBefore),
+    Test.equal "tagFeed for sky finds img1" 1 (L.length skyFeed),
+    Test.that "referencedHashes includes rev2 blob h3 before tombstone" (L.member h3 refsBefore),
+    Test.that "img1 is tombstoned after Tombstone record" (Log.isTombstoned catAfter "img1"),
+    Test.equal "img1 removed from live images map" O.None (Log.getImage catAfter "img1"),
+    Test.that "h3 is no longer referenced after img1 tombstone (eligible for sweep)" (not (L.member h3 refsAfter))].

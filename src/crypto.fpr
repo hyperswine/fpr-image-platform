@@ -1,0 +1,169 @@
+# crypto.fpr -- Ed25519 key generation, signing (RFC 8032), and verification.
+#
+# Uses std/ed25519 for verification and implements RFC 8032 Section 5.1.5 / 5.1.6
+# key derivation and signing natively using exact Int arithmetic and std/sha.
+
+Ed = use "std/ed25519".
+Sha = use "std/sha".
+Enc = use "std/encoding".
+F = use "std/file".
+ST = use "std/stream".
+L = use "std/list".
+
+p = BITSHIFTL 1 255 - 19.
+order = BITSHIFTL 1 252 + (((350157278 * 4294967296 + 2734136534) * 4294967296 + 1477600026) * 4294967296 + 1559614445).
+
+md : Int -> Int .
+md x = x % p.
+
+power : Int -> Int -> Int -> Int .
+power b e m = powerGo (b % m) e 1 m 256.
+powerGo : Int -> Int -> Int -> Int -> (fuel : Int | measure fuel) -> Int .
+powerGo b e acc m fuel =
+  if fuel <= 0 then acc
+  else if e <= 0 then acc
+  else powerGo (b * b % m) (BITSHIFTR e 1) (if band e 1 == 1 then acc * b % m else acc) m (fuel - 1).
+
+inverse : Int -> Int .
+inverse x = power x (p - 2) p.
+
+d = md (0 - 121665 * inverse 121666).
+
+Point = Record { x : Int, y : Int, z : Int, t : Int }.
+
+identity : Point .
+identity = { x = 0, y = 1, z = 1, t = 0 }.
+
+add : Point -> Point -> Point .
+add a b =
+  pa = md ((a.y - a.x) * (b.y - b.x));
+  pb = md ((a.y + a.x) * (b.y + b.x));
+  pc = md (2 * d * a.t % p * b.t);
+  pd = md (2 * a.z * b.z);
+  e2 = md (pb - pa);
+  f = md (pd - pc);
+  g = md (pd + pc);
+  h = md (pb + pa);
+  { x = md (e2 * f), y = md (g * h), z = md (f * g), t = md (e2 * h) }.
+
+times : Int -> Point -> Point .
+times n pt = timesGo n pt identity 255.
+timesGo : Int -> Point -> Point -> (bit : Int | measure bit) -> Point .
+timesGo n pt acc bit =
+  if bit < 0 then acc
+  else
+    doubled = add acc acc;
+    timesGo n pt (if band (BITSHIFTR n bit) 1 == 1 then add doubled pt else doubled) (bit - 1).
+
+base : Point .
+base =
+  # RFC 8032 5.1 base point B = (Bx, 4/5 mod p)
+  y = md (4 * inverse 5);
+  x = 15112221349535400772501151409588531511454012693041857206046113283949847762202;
+  { x = x, y = y, z = 1, t = md (x * y) }.
+
+littleEndian : String -> Int .
+littleEndian bytes = leGo bytes (strlen bytes) 0.
+leGo : String -> (n : Int | measure n) -> Int -> Int .
+leGo bytes n acc = if n <= 0 then acc else leGo bytes (n - 1) (acc * 256 + charAt bytes (n - 1)).
+
+encodeLE : Int -> Int -> String .
+encodeLE val len = strJoin "" (encodeLEGo val len Nil).
+encodeLEGo : Int -> (n : Int | measure n) -> List String -> List String .
+encodeLEGo val n acc =
+  if n <= 0 then L.reverse acc
+  else encodeLEGo (BITSHIFTR val 8) (n - 1) (chr (band val 255) :: acc).
+
+encodePoint : Point -> String .
+encodePoint pt =
+  zi = inverse pt.z;
+  x = md (pt.x * zi);
+  y = md (pt.y * zi);
+  yWithSign = bor y (BITSHIFTL (band x 1) 255);
+  encodeLE yWithSign 32.
+
+# Clamp the lower 32 bytes of SHA-512(seed) per RFC 8032 Section 5.1.5
+clampScalar : String -> Int .
+clampScalar h32 =
+  b0 = band (charAt h32 0) 248;
+  b31 = bor (band (charAt h32 31) 127) 64;
+  mid = substr h32 1 30;
+  clamped = strJoin "" [chr b0, mid, chr b31];
+  littleEndian clamped.
+
+# Read 32 cryptographically random bytes from /dev/urandom
+generateSeed : Unit -> Result String String .
+generateSeed _ =
+  case F.withOpen "/dev/urandom" "r" (fn s -> ST.read 32 s) of
+    Err why -> Err "crypto: cannot read /dev/urandom: {why}"
+  | Ok bytes ->
+      if strlen bytes == 32 then Ok bytes
+      else Err "crypto: short read from /dev/urandom ({strlen bytes} bytes)".
+
+# Derive the 32-byte Ed25519 public key from a 32-byte seed.
+publicKey : String -> Result String String .
+publicKey seed =
+  if strlen seed != 32 then Err "crypto: seed must be 32 bytes"
+  else
+    h = Sha.sha512Bytes seed;
+    s = clampScalar (substr h 0 32);
+    Ok (encodePoint (times s base)).
+
+# Sign a message with a 32-byte Ed25519 seed, returning the 64-byte signature.
+sign : String -> String -> Result String String .
+sign seed message =
+  if strlen seed != 32 then Err "crypto: seed must be 32 bytes"
+  else
+    h = Sha.sha512Bytes seed;
+    s = clampScalar (substr h 0 32);
+    prefix = substr h 32 32;
+    pub = encodePoint (times s base);
+    r = littleEndian (Sha.sha512Bytes (strcat prefix message)) % order;
+    rBytes = encodePoint (times r base);
+    k = littleEndian (Sha.sha512Bytes (strJoin "" [rBytes, pub, message])) % order;
+    sigS = (r + k * s) % order;
+    Ok (strcat rBytes (encodeLE sigS 32)).
+
+verify : String -> String -> String -> Bool .
+verify pub message sig = Ed.verify pub message sig.
+
+validKey : String -> Bool .
+validKey pub = Ed.validKey pub.
+
+# Hex convenience wrappers for text/JSON storage
+seedFromHex : String -> Result String String .
+seedFromHex hexStr = case Enc.fromHex hexStr of
+    Err why -> Err why
+  | Ok b -> if strlen b == 32 then Ok b else Err "crypto: seed must be 32 bytes (64 hex chars)".
+
+pubFromHex : String -> Result String String .
+pubFromHex hexStr = case Enc.fromHex hexStr of
+    Err why -> Err why
+  | Ok b -> if strlen b == 32 and Ed.validKey b then Ok b else Err "crypto: invalid Ed25519 public key".
+
+sigFromHex : String -> Result String String .
+sigFromHex hexStr = case Enc.fromHex hexStr of
+    Err why -> Err why
+  | Ok b -> if strlen b == 64 then Ok b else Err "crypto: signature must be 64 bytes (128 hex chars)".
+
+verifyHex : String -> String -> String -> Bool .
+verifyHex pubHex message sigHex =
+  case (pubFromHex pubHex, sigFromHex sigHex) of
+    (Ok pub, Ok sig) -> Ed.verify pub message sig
+  | _ -> False.
+
+signHex : String -> String -> Result String String .
+signHex seedHex message =
+  case seedFromHex seedHex of
+    Err why -> Err why
+  | Ok seed -> (case sign seed message of
+      Err why -> Err why
+    | Ok sig -> Ok (Enc.hex sig)).
+
+publicKeyHex : String -> Result String String .
+publicKeyHex seedHex =
+  case seedFromHex seedHex of
+    Err why -> Err why
+  | Ok seed -> (case publicKey seed of
+      Err why -> Err why
+    | Ok pub -> Ok (Enc.hex pub)).

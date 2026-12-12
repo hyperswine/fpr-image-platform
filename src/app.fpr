@@ -1,0 +1,394 @@
+# app.fpr -- std/live + std/ui + std/media gallery, image viewer, and album viewer.
+#
+# Routes:
+#   /                     mixed public gallery (1 card per upload batch; sort & pagination in URL)
+#   /i/<id>               image viewer (latest revision)
+#   /i/<id>/v/<rev>       image viewer (specific revision)
+#   /a/<album-id>         album viewer (ordered member grid)
+#   /tag/<tag>            tag-filtered public gallery
+#   /@<handle>            uploader profile gallery
+
+Log = use "log".
+Handlers = use "http_handlers".
+Live = use "std/live".
+LJ = use "std/livejs".
+UI = use "std/ui".
+G = use "std/view".
+Media = use "std/media".
+H = use "std/http".
+Enc = use "std/encoding".
+S = use "std/string".
+L = use "std/list".
+O = use "std/option".
+P = use "std/path".
+
+# ---- routing -----------------------------------------------------------------
+
+Route = Type (
+    GalleryRoute String Int Int
+  | ImageRoute String (O.Option Int)
+  | AlbumRoute String
+  | TagRoute String String Int Int
+  | HandleRoute String String Int Int
+  | NotFoundRoute String
+).
+
+defaultPerPage = 24.
+
+parseRoute : String -> Route .
+parseRoute url =
+  (path, query) = H.splitTarget url;
+  params = Enc.query query;
+  sort = paramOr "sort" "latest" params;
+  page = clampMin 1 (paramIntOr "page" 1 params);
+  perPage = clampRange 1 96 (paramIntOr "per_page" defaultPerPage params);
+  if path == "" or path == "/" then GalleryRoute sort page perPage
+  else if S.startsWith "/i/" path then parseImageRoute (S.dropLeft 3 path)
+  else if S.startsWith "/a/" path then
+    id = S.dropLeft 3 path;
+    if Log.validId id then AlbumRoute id else NotFoundRoute path
+  else if S.startsWith "/tag/" path then
+    rawTag = S.dropLeft 5 path;
+    tag = case Enc.fromUrl rawTag of Ok t -> t | Err _ -> rawTag;
+    if strlen tag > 0 then TagRoute tag sort page perPage else NotFoundRoute path
+  else if S.startsWith "/@" path then
+    handle = S.dropLeft 2 path;
+    if Log.validHandle handle then HandleRoute handle sort page perPage else NotFoundRoute path
+  else NotFoundRoute path.
+
+parseImageRoute : String -> Route .
+parseImageRoute rest =
+  parts = S.split "/" rest;
+  case parts of
+    Nil -> NotFoundRoute "/i/{rest}"
+  | id :: tail -> (case tail of
+      Nil -> if Log.validId id then ImageRoute id O.None else NotFoundRoute "/i/{rest}"
+    | tag :: more -> (case more of
+        Nil -> NotFoundRoute "/i/{rest}"
+      | revStr :: extra -> (case extra of
+          Nil ->
+            if tag != "v" or not (Log.validId id) then NotFoundRoute "/i/{rest}"
+            else (case S.toInt revStr of
+                Ok n -> if n >= 1 then ImageRoute id (O.Some n) else NotFoundRoute "/i/{rest}"
+              | Err _ -> NotFoundRoute "/i/{rest}")
+        | _ :: _ -> NotFoundRoute "/i/{rest}"))).
+
+paramOr : String -> String -> List (String, String) -> String .
+paramOr name fallback params = case L.find (fn p -> case p of (k, _) -> k == name) params of
+    O.Some (_, v) -> if strlen v == 0 then fallback else v
+  | O.None -> fallback.
+
+paramIntOr : String -> Int -> List (String, String) -> Int .
+paramIntOr name fallback params = case L.find (fn p -> case p of (k, _) -> k == name) params of
+    O.Some (_, v) -> (case S.toInt v of Ok n -> n | Err _ -> fallback)
+  | O.None -> fallback.
+
+clampMin : Int -> Int -> Int .
+clampMin lo n = if n < lo then lo else n.
+
+clampRange : Int -> Int -> Int -> Int .
+clampRange lo hi n = if n < lo then lo else if n > hi then hi else n.
+
+# ---- live model & messages ---------------------------------------------------
+
+Msg = Type (RouteTo String | Reload | Noop).
+
+Session = Record { sid : Int, route : Route }.
+
+Model = Record {
+  root : String,
+  operators : List String,
+  cat : Log.Catalogue,
+  sessions : List Session
+}.
+
+Proj = Record {
+  route : Route,
+  cat : Log.Catalogue
+}.
+
+initModel : String -> List String -> Log.Catalogue -> Model .
+initModel root operators cat = {
+  root = root,
+  operators = operators,
+  cat = cat,
+  sessions = Nil
+}.
+
+sessionSid : Session -> Int .
+sessionSid s = s.sid.
+
+defaultSession : Int -> Session .
+defaultSession sid = { sid = sid, route = GalleryRoute "latest" 1 defaultPerPage }.
+
+update : Live.Ev Msg -> Model -> (Model, List (Live.Cmd Msg)) .
+update ev model = case ev of
+    Live.Joined sid ->
+      ({ model | sessions = Live.sessionPut sessionSid (defaultSession sid) model.sessions }, Nil)
+  | Live.Left sid ->
+      ({ model | sessions = Live.sessionDrop sessionSid sid model.sessions }, Nil)
+  | Live.Refused _ _ -> (model, Nil)
+  | Live.Msg sid msg -> (case msg of
+        RouteTo url ->
+          # Reload catalogue on navigation so fresh CLI/upload publishes are visible immediately
+          cat2 = case Log.loadCatalogue model.operators model.root of Ok c -> c | Err _ -> model.cat;
+          s2 = { sid = sid, route = parseRoute url };
+          ({ model | cat = cat2, sessions = Live.sessionPut sessionSid s2 model.sessions }, Nil)
+      | Reload ->
+          cat2 = case Log.loadCatalogue model.operators model.root of Ok c -> c | Err _ -> model.cat;
+          ({ model | cat = cat2 }, Nil)
+      | Noop -> (model, Nil)).
+
+project : Int -> Model -> Proj .
+project sid model =
+  s = Live.sessionGet sessionSid defaultSession sid model.sessions;
+  { route = s.route, cat = model.cat }.
+
+sameProj : Proj -> Proj -> Bool .
+sameProj a b = a == b.
+
+pageStatus : Proj -> Int .
+pageStatus p = case p.route of
+    GalleryRoute _ _ _ -> 200
+  | TagRoute _ _ _ _ -> 200
+  | ImageRoute id optRev ->
+      if Log.isTombstoned p.cat id then 410
+      else (case optRev of
+          O.None -> (case Log.getImage p.cat id of O.Some _ -> 200 | O.None -> 404)
+        | O.Some rev -> (case Log.getImageRev p.cat id rev of O.Some _ -> 200 | O.None -> 404))
+  | AlbumRoute id ->
+      if Log.isTombstoned p.cat id then 410
+      else (case Log.getAlbum p.cat id of O.Some _ -> 200 | O.None -> 404)
+  | HandleRoute handle _ _ _ ->
+      (case Log.handleFeed p.cat handle False of O.Some _ -> 200 | O.None -> 404)
+  | NotFoundRoute _ -> 404.
+
+pageTitle : Proj -> String .
+pageTitle p = case p.route of
+    GalleryRoute _ _ _ -> "Gallery — image.cswine.cloud"
+  | TagRoute tag _ _ _ -> "#{tag} — image.cswine.cloud"
+  | HandleRoute handle _ _ _ -> "@{handle} — image.cswine.cloud"
+  | ImageRoute id _ ->
+      (case Log.getImage p.cat id of
+          O.Some e -> "{e.latest.title} — image.cswine.cloud"
+        | O.None -> if Log.isTombstoned p.cat id then "Removed — image.cswine.cloud" else "Not Found — image.cswine.cloud")
+  | AlbumRoute id ->
+      (case Log.getAlbum p.cat id of
+          O.Some a -> "{a.title} — image.cswine.cloud"
+        | O.None -> if Log.isTombstoned p.cat id then "Removed — image.cswine.cloud" else "Not Found — image.cswine.cloud")
+  | NotFoundRoute _ -> "Not Found — image.cswine.cloud".
+
+# ---- views (std/ui + std/media) ----------------------------------------------
+
+viewTree : Proj -> G.Node .
+viewTree p =
+  UI.page UI.night { UI.stack | gap = 4, pad = 4 } [
+    headerBar p.cat,
+    mainContent p].
+
+headerBar : Log.Catalogue -> G.Node .
+headerBar cat =
+  UI.hstack { UI.stack | justify = UI.Between, align = UI.Center, wrap = True, gap = 3 } [
+    UI.hstack { UI.stack | align = UI.Center, gap = 3 } [
+      UI.link { UI.txt | size = UI.Title, tone = UI.Ink } "/" "image.cswine.cloud",
+      UI.badge UI.Accent "FP-RISC"],
+    UI.hstack { UI.stack | align = UI.Center, gap = 3 } [
+      UI.link { UI.txt | size = UI.Tag, tone = UI.Muted } "/?sort=latest" "Latest",
+      UI.link { UI.txt | size = UI.Tag, tone = UI.Muted } "/?sort=oldest" "Oldest",
+      UI.label { UI.txt | size = UI.Caption, tone = UI.Faint } "{cat.recordCount} log records"]].
+
+mainContent : Proj -> G.Node .
+mainContent p = case p.route of
+    GalleryRoute sort page perPage ->
+      items = Log.publicFeed p.cat (sort == "oldest");
+      galleryView p.cat "Gallery" "" "/" sort page perPage items
+  | TagRoute tag sort page perPage ->
+      items = Log.tagFeed p.cat tag (sort == "oldest");
+      galleryView p.cat "#{tag}" "Tagged with #{tag}" "/tag/{Enc.url tag}" sort page perPage items
+  | HandleRoute handle sort page perPage -> (case Log.handleFeed p.cat handle (sort == "oldest") of
+        O.None -> problemCard "404 Not Found" "No uploader @{handle} was found."
+      | O.Some items -> galleryView p.cat "@{handle}" "Uploads by @{handle}" "/@{handle}" sort page perPage items)
+  | ImageRoute id optRev -> imageView p.cat id optRev
+  | AlbumRoute id -> albumView p.cat id
+  | NotFoundRoute path -> problemCard "404 Not Found" "No page exists at {path}.".
+
+galleryView : Log.Catalogue -> String -> String -> String -> String -> Int -> Int -> List Log.FeedItem -> G.Node .
+galleryView cat heading subtitle basePath sort page perPage items =
+  total = L.length items;
+  start = (page - 1) * perPage;
+  slice = L.take perPage (L.drop start items);
+  pages = if total == 0 then 1 else (total + perPage - 1) / perPage;
+  UI.vstack { UI.stack | gap = 4 } [
+    UI.hstack { UI.stack | justify = UI.Between, align = UI.Baseline, wrap = True, gap = 2 } [
+      UI.vstack { UI.stack | gap = 1 } [
+        UI.label { UI.txt | size = UI.Heading } heading,
+        if strlen subtitle > 0 then UI.label { UI.txt | size = UI.Caption, tone = UI.Muted } subtitle else UI.none Unit],
+      UI.label { UI.txt | size = UI.Caption, tone = UI.Muted } "{total} item(s) · page {page} of {pages}"],
+    if slice == Nil then
+      UI.card UI.panel [
+        UI.label { UI.txt | size = UI.Body, tone = UI.Muted } "No public images yet. Publish one with `ip publish` or `/upload/`."]
+    else
+      UI.hstack { UI.stack | gap = 4, wrap = True, align = UI.Start } (L.map (feedCard cat) slice),
+    pagerBar basePath sort page perPage pages].
+
+feedCard : Log.Catalogue -> Log.FeedItem -> G.Node .
+feedCard cat item = case item of
+    Log.FeedImage entry ->
+      rev = entry.latest;
+      UI.keyed "img-{entry.id}" (
+        UI.cardWith { UI.panel | gap = 2, pad = 3 } [G.utilities [G.Width (G.Px 260)]] [
+          UI.linkBox { UI.stack | gap = 2 } "/i/{entry.id}" [
+            thumbFrame "/o/{rev.thumb.hash}" rev.title rev.thumb.width rev.thumb.height,
+            UI.label { UI.txt | size = UI.Strong, wrap = False } (if strlen rev.title > 0 then rev.title else entry.id),
+            UI.hstack { UI.stack | justify = UI.Between, align = UI.Center, gap = 2 } [
+              UI.label { UI.txt | size = UI.Caption, tone = UI.Muted } "{rev.width}×{rev.height}",
+              UI.badge UI.Muted rev.ext]]])
+  | Log.FeedAlbum alb ->
+      coverImg = Log.getImage cat alb.cover;
+      thumbNode = case coverImg of
+          O.Some e -> thumbFrame "/o/{e.latest.thumb.hash}" alb.title e.latest.thumb.width e.latest.thumb.height
+        | O.None -> UI.label { UI.txt | size = UI.Caption, tone = UI.Faint } "Album";
+      UI.keyed "alb-{alb.id}" (
+        UI.cardWith { UI.panel | gap = 2, pad = 3 } [G.utilities [G.Width (G.Px 260)]] [
+          UI.linkBox { UI.stack | gap = 2 } "/a/{alb.id}" [
+            thumbNode,
+            UI.label { UI.txt | size = UI.Strong, wrap = False } (if strlen alb.title > 0 then alb.title else alb.id),
+            UI.hstack { UI.stack | justify = UI.Between, align = UI.Center, gap = 2 } [
+              UI.label { UI.txt | size = UI.Caption, tone = UI.Muted } "Album",
+              UI.badge UI.Accent "{L.length alb.items} images"]]]).
+
+# Full-frame (un-cropped) thumbnail box using G.Contain so framing matches the original.
+thumbFrame : String -> String -> Int -> Int -> G.Node .
+thumbFrame src alt w h =
+  UI.element "div" [G.utilities [
+      G.Width (G.Pct 100), G.Height (G.Px 180), G.Display G.Flex,
+      G.AlignItems G.AlignCenter, G.JustifyContent G.JustifyCenter,
+      G.Background (G.Rgb 14 16 20), G.Radius (G.Px 6), G.Overflow G.OverflowHidden]] [
+    Media.image { Media.still | src = src, alt = alt, width = w, height = h, fit = G.Contain, lazy = True }
+      [G.utilities [G.MaxHeight (G.Px 180), G.MaxWidth (G.Pct 100), G.Width G.Auto, G.Height G.Auto]]].
+
+pagerBar : String -> String -> Int -> Int -> Int -> G.Node .
+pagerBar basePath sort page perPage pages =
+  if pages <= 1 then UI.none Unit
+  else
+    UI.hstack { UI.stack | gap = 3, align = UI.Center } [
+      if page > 1 then UI.link { UI.txt | size = UI.Tag, tone = UI.Accent } "{basePath}?sort={sort}&page={page - 1}&per_page={perPage}" "← Previous"
+      else UI.label { UI.txt | size = UI.Tag, tone = UI.Faint } "← Previous",
+      UI.label { UI.txt | size = UI.Caption, tone = UI.Muted } "Page {page} / {pages}",
+      if page < pages then UI.link { UI.txt | size = UI.Tag, tone = UI.Accent } "{basePath}?sort={sort}&page={page + 1}&per_page={perPage}" "Next →"
+      else UI.label { UI.txt | size = UI.Tag, tone = UI.Faint } "Next →"].
+
+# ---- image viewer (/i/<id> and /i/<id>/v/<rev>) ------------------------------
+
+imageView : Log.Catalogue -> String -> O.Option Int -> G.Node .
+imageView cat id optRev =
+  if Log.isTombstoned cat id then
+    problemCard "410 Gone" "Image {id} has been removed."
+  else case Log.getImage cat id of
+    O.None -> problemCard "404 Not Found" "Image {id} does not exist."
+  | O.Some entry ->
+      selected = case optRev of
+          O.None -> O.Some entry.latest
+        | O.Some r -> Log.getImageRev cat id r;
+      case selected of
+        O.None -> problemCard "404 Not Found" "Revision not found for image {id}."
+      | O.Some rev ->
+          displayVar = case rev.preview of O.Some pv -> pv | O.None -> rev.full;
+          author = Log.handleForPubkey cat rev.pubkey;
+          UI.vstack { UI.stack | gap = 4, fill = UI.Broad } [
+            UI.hstack { UI.stack | justify = UI.Between, align = UI.Center, wrap = True, gap = 2 } [
+              UI.link { UI.txt | size = UI.Tag, tone = UI.Accent } "/" "← Back to gallery",
+              UI.hstack { UI.stack | gap = 2, align = UI.Center } [
+                UI.badge UI.Muted "rev {rev.rev}",
+                UI.badge UI.Muted rev.visibility]],
+            UI.card UI.panel [
+              UI.element "div" [G.utilities [
+                  G.Display G.Flex, G.JustifyContent G.JustifyCenter, G.AlignItems G.AlignCenter,
+                  G.Background (G.Rgb 14 16 20), G.Radius (G.Px 8), G.Padding (G.Px 12)]] [
+                Media.image { Media.still | src = "/o/{displayVar.hash}", alt = rev.title, width = displayVar.width, height = displayVar.height, fit = G.Contain, lazy = False }
+                  [G.utilities [G.MaxHeight (G.Vh 78), G.MaxWidth (G.Pct 100), G.Width G.Auto, G.Height G.Auto]]],
+              UI.vstack { UI.stack | gap = 2 } [
+                UI.label { UI.txt | size = UI.Title } (if strlen rev.title > 0 then rev.title else rev.id),
+                if strlen rev.description > 0 then UI.label { UI.txt | size = UI.Body, tone = UI.Muted, pre = True } rev.description else UI.none Unit,
+                UI.hstack { UI.stack | gap = 3, wrap = True, align = UI.Center } [
+                  UI.label { UI.txt | size = UI.Caption, tone = UI.Muted } "{rev.width}×{rev.height} · {rev.mime} · {rev.full.bytes} bytes",
+                  UI.label { UI.txt | size = UI.Caption, tone = UI.Faint } "by {author}"],
+                if rev.tags != Nil then
+                  UI.hstack { UI.stack | gap = 2, wrap = True } (L.map tagLink rev.tags)
+                else UI.none Unit,
+                UI.rule Unit,
+                UI.hstack { UI.stack | gap = 3, wrap = True, align = UI.Center } [
+                  UI.linkOut { UI.txt | size = UI.Tag, tone = UI.Accent } "/f/{rev.id}.{rev.ext}" "Direct full image (/f/{rev.id}.{rev.ext})",
+                  UI.linkOut { UI.txt | size = UI.Tag, tone = UI.Muted } "/o/{rev.full.hash}" "Immutable blob (/o/{S.left 12 rev.full.hash}…)",
+                  UI.linkOut { UI.txt | size = UI.Tag, tone = UI.Muted } "/t/{rev.id}" "Thumbnail (/t/{rev.id})"],
+                if L.length entry.revisions > 1 then
+                  UI.hstack { UI.stack | gap = 2, wrap = True, align = UI.Center } (
+                    UI.label { UI.txt | size = UI.Caption, tone = UI.Faint } "Revisions:" ::
+                    L.map (fn r -> UI.link { UI.txt | size = UI.Caption, tone = UI.Accent } "/i/{entry.id}/v/{r.rev}" "v{r.rev}") entry.revisions)
+                else UI.none Unit]]].
+
+tagLink : String -> G.Node .
+tagLink tag =
+  UI.link { UI.txt | size = UI.Tag, tone = UI.Accent } "/tag/{Enc.url tag}" "#{tag}".
+
+# ---- album viewer (/a/<album-id>) --------------------------------------------
+
+albumView : Log.Catalogue -> String -> G.Node .
+albumView cat id =
+  if Log.isTombstoned cat id then
+    problemCard "410 Gone" "Album {id} has been removed."
+  else case Log.getAlbum cat id of
+    O.None -> problemCard "404 Not Found" "Album {id} does not exist."
+  | O.Some alb ->
+      members = L.filterMap (fn imgId -> Log.getImage cat imgId) alb.items;
+      UI.vstack { UI.stack | gap = 4 } [
+        UI.hstack { UI.stack | justify = UI.Between, align = UI.Center, wrap = True, gap = 2 } [
+          UI.link { UI.txt | size = UI.Tag, tone = UI.Accent } "/" "← Back to gallery",
+          UI.badge UI.Accent "{L.length members} images"],
+        UI.vstack { UI.stack | gap = 1 } [
+          UI.label { UI.txt | size = UI.Title } (if strlen alb.title > 0 then alb.title else alb.id),
+          if strlen alb.description > 0 then UI.label { UI.txt | size = UI.Body, tone = UI.Muted, pre = True } alb.description else UI.none Unit,
+          if alb.tags != Nil then UI.hstack { UI.stack | gap = 2, wrap = True } (L.map tagLink alb.tags) else UI.none Unit],
+        UI.hstack { UI.stack | gap = 4, wrap = True, align = UI.Start } (L.map (fn e -> feedCard cat (Log.FeedImage e)) members)].
+
+problemCard : String -> String -> G.Node .
+problemCard heading body =
+  UI.vstack { UI.stack | gap = 4, fill = UI.Reading } [
+    UI.card UI.panel [
+      UI.label { UI.txt | size = UI.Title, tone = UI.Danger } heading,
+      UI.label { UI.txt | size = UI.Body, tone = UI.Muted } body,
+      UI.link { UI.txt | size = UI.Tag, tone = UI.Accent } "/" "← Return to gallery"]].
+
+# ---- starting the server -----------------------------------------------------
+
+serve : String -> String -> Int -> List String -> (Int -> Unit) -> Result String String .
+serve root host port operators onReady =
+  case Log.loadCatalogue operators root of
+    Err why -> Err "cannot load catalogue: {why}"
+  | Ok cat ->
+      hcfg = { root = root, operators = operators, maxBodyBytes = 26214400 };
+      cfg = { Live.routedDefaults |
+        address = host,
+        port = port,
+        title = "image.cswine.cloud",
+        store = P.join root "live.kvlog",
+        journal = False,
+        script = LJ.src Unit,
+        body = UI.body,
+        ready = onReady,
+        handlers = Handlers.makeHandlers hcfg };
+      app = {
+        init = initModel root operators cat,
+        update = update,
+        fields = Nil,
+        codec = @Msg,
+        subs = (fn _ -> Nil),
+        css = (fn p -> UI.css (viewTree p)),
+        cache = Unit,
+        view = (fn _ p cache -> (G.renderStyled (viewTree p), cache)),
+        project = project,
+        same = sameProj,
+        route = RouteTo,
+        title = pageTitle,
+        status = pageStatus };
+      Ok (Live.serveRoutedStatus cfg app).

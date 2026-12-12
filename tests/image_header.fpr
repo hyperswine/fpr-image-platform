@@ -1,0 +1,110 @@
+# tests/image_header.fpr -- strict PNG/JPEG/WebP header validation and EXIF rejection tests.
+Img = use "../src/image_header".
+Test = use "std/test".
+S = use "std/string".
+L = use "std/list".
+
+b : List Int -> String .
+b xs = strJoin "" (L.map chr xs).
+
+u32be : Int -> String .
+u32be n = b [(n / 16777216) % 256, (n / 65536) % 256, (n / 256) % 256, n % 256].
+
+u16be : Int -> String .
+u16be n = b [(n / 256) % 256, n % 256].
+
+u32le : Int -> String .
+u32le n = b [n % 256, (n / 256) % 256, (n / 65536) % 256, (n / 16777216) % 256].
+
+u24le : Int -> String .
+u24le n = b [n % 256, (n / 256) % 256, (n / 65536) % 256].
+
+pngChunk : String -> String -> String .
+pngChunk ctype payload = strJoin "" [u32be (strlen payload), ctype, payload, b [0, 0, 0, 0]].
+
+makePng : Int -> Int -> Int -> String -> String .
+makePng w h colorType extraChunks =
+  sig = b [137, 80, 78, 71, 13, 10, 26, 10];
+  ihdr = pngChunk "IHDR" (strJoin "" [u32be w, u32be h, b [8, colorType, 0, 0, 0]]);
+  iend = pngChunk "IEND" "";
+  strJoin "" [sig, ihdr, extraChunks, iend].
+
+makeJpeg : Int -> Int -> String -> String .
+makeJpeg w h extraSegs =
+  soi = b [255, 216];
+  # SOF0: FF C0, len=11 (2+1+2+2+1+3), prec=8, height, width, comps=1, compSpec=1,17,0
+  sof0 = strJoin "" [b [255, 192], u16be 11, b [8], u16be h, u16be w, b [1, 1, 17, 0]];
+  sos = b [255, 218, 0, 8, 1, 1, 0, 0, 63, 0];
+  eoi = b [255, 217];
+  strJoin "" [soi, extraSegs, sof0, sos, eoi].
+
+makeWebpVp8L : Int -> Int -> Bool -> String .
+makeWebpVp8L w h alpha =
+  bits = (w - 1) + BITSHIFTL (h - 1) 14 + (if alpha then BITSHIFTL 1 28 else 0);
+  chunkData = strcat (chr 47) (u32le bits);
+  # padded chunk size is 5 -> pad 1 byte to 6
+  chunk = strJoin "" ["VP8L", u32le 5, chunkData, chr 0];
+  riffSize = 4 + strlen chunk;
+  strJoin "" ["RIFF", u32le riffSize, "WEBP", chunk].
+
+makeWebpVp8X : Int -> Int -> Int -> String -> String .
+makeWebpVp8X w h flags extra =
+  vp8xData = strJoin "" [b [flags, 0, 0, 0], u24le (w - 1), u24le (h - 1)];
+  vp8x = strJoin "" ["VP8X", u32le 10, vp8xData];
+  riffSize = 4 + strlen vp8x + strlen extra;
+  strJoin "" ["RIFF", u32le riffSize, "WEBP", vp8x, extra].
+
+isErr : Result a String -> Bool .
+isErr r = case r of Ok _ -> False | Err _ -> True.
+
+errText : Result a String -> String .
+errText r = case r of Ok _ -> "" | Err why -> why.
+
+main =
+  validPng = makePng 1920 1080 6 "";
+  pngRes = Img.validate validPng;
+  exifPng = makePng 100 100 2 (pngChunk "eXIf" "MM\0*");
+  exifPngRes = Img.validate exifPng;
+  hugePng = makePng 20000 100 2 "";
+  hugePngRes = Img.validate hugePng;
+  mpPng = makePng 10000 10000 2 "";
+  mpPngRes = Img.validate mpPng;
+
+  validJpeg = makeJpeg 1280 720 "";
+  jpegRes = Img.validate validJpeg;
+  exifSeg = strJoin "" [b [255, 225], u16be 10, "Exif\0\0", "MM"];
+  exifJpeg = makeJpeg 640 480 exifSeg;
+  exifJpegRes = Img.validate exifJpeg;
+
+  validWebp = makeWebpVp8L 800 600 True;
+  webpRes = Img.validate validWebp;
+  exifWebpFlag = makeWebpVp8X 800 600 8 "";
+  exifWebpFlagRes = Img.validate exifWebpFlag;
+  exifChunk = strJoin "" ["EXIF", u32le 4, "abcd"];
+  exifWebpChunk = makeWebpVp8X 800 600 0 exifChunk;
+  exifWebpChunkRes = Img.validate exifWebpChunk;
+
+  badMagic = Img.validate "not an image at all";
+  truncPng = Img.validate (substr validPng 0 16);
+
+  Test.run [
+    Test.equal "valid PNG parsed with dimensions and alpha"
+      (Ok { format = "png", mime = "image/png", ext = "png", width = 1920, height = 1080, bytes = strlen validPng, hasAlpha = True })
+      pngRes,
+    Test.that "PNG with eXIf chunk is rejected" (isErr exifPngRes and S.contains "EXIF" (errText exifPngRes)),
+    Test.that "PNG exceeding 16384px side limit is rejected" (isErr hugePngRes and S.contains "exceed" (errText hugePngRes)),
+    Test.that "PNG exceeding 64MP pixel limit is rejected" (isErr mpPngRes and S.contains "pixel" (errText mpPngRes)),
+    Test.equal "valid JPEG parsed with SOF0 dimensions"
+      (Ok { format = "jpeg", mime = "image/jpeg", ext = "jpg", width = 1280, height = 720, bytes = strlen validJpeg, hasAlpha = False })
+      jpegRes,
+    Test.that "JPEG with APP1 Exif is rejected" (isErr exifJpegRes and S.contains "EXIF" (errText exifJpegRes)),
+    Test.equal "valid WebP VP8L parsed with alpha"
+      (Ok { format = "webp", mime = "image/webp", ext = "webp", width = 800, height = 600, bytes = strlen validWebp, hasAlpha = True })
+      webpRes,
+    Test.that "WebP with VP8X EXIF flag is rejected" (isErr exifWebpFlagRes and S.contains "EXIF" (errText exifWebpFlagRes)),
+    Test.that "WebP with EXIF chunk is rejected" (isErr exifWebpChunkRes and S.contains "EXIF" (errText exifWebpChunkRes)),
+    Test.that "unrecognized magic bytes rejected" (isErr badMagic),
+    Test.that "truncated PNG rejected" (isErr truncPng),
+    Test.equal "sniffMime identifies PNG" "image/png" (Img.sniffMime validPng),
+    Test.equal "sniffMime identifies JPEG" "image/jpeg" (Img.sniffMime validJpeg),
+    Test.equal "sniffMime identifies WebP" "image/webp" (Img.sniffMime validWebp)].

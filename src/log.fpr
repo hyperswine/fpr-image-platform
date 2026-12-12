@@ -1,0 +1,549 @@
+# log.fpr -- signed append-only control log (ip/record/v1) and derived catalogue.
+#
+# Each line of <root>/control.log is a JSON object:
+#   {"v":"ip/record/v1","payload":{...},"sig":"<128-hex>"}
+#
+# Because std/json renders objects with sorted keys, J.render payload is
+# deterministic canonical JSON. Signatures cover "ip/record/v1\n" + canonicalPayload.
+# Replaying the log deterministically rebuilds accounts, images (with revision
+# history), albums, tombstones, the mixed public gallery feed, and referenced hashes.
+
+Crypto = use "crypto".
+Store = use "store".
+F = use "std/file".
+J = use "std/json".
+P = use "std/path".
+S = use "std/string".
+L = use "std/list".
+O = use "std/option".
+M = use "std/sortedmap".
+Ord = use "std/order".
+
+recordVersion = "ip/record/v1".
+
+# ---- domain types ------------------------------------------------------------
+
+Variant = Record {
+  hash : String,
+  width : Int,
+  height : Int,
+  bytes : Int,
+  mime : String
+}.
+
+ImageRev = Record {
+  id : String,
+  rev : Int,
+  prev : String,
+  pubkey : String,
+  title : String,
+  description : String,
+  tags : List String,
+  visibility : String,
+  mime : String,
+  ext : String,
+  width : Int,
+  height : Int,
+  thumb : Variant,
+  preview : O.Option Variant,
+  full : Variant,
+  ts : Int
+}.
+
+ImageEntry = Record {
+  id : String,
+  latest : ImageRev,
+  revisions : List ImageRev
+}.
+
+AlbumEntry = Record {
+  id : String,
+  pubkey : String,
+  title : String,
+  description : String,
+  tags : List String,
+  visibility : String,
+  cover : String,
+  items : List String,
+  ts : Int
+}.
+
+Account = Record {
+  handle : String,
+  pubkey : String,
+  bio : String,
+  ts : Int
+}.
+
+TombstoneEntry = Record {
+  target : String,
+  kind : String,
+  pubkey : String,
+  reason : String,
+  ts : Int
+}.
+
+FeedItem = Type (FeedImage ImageEntry | FeedAlbum AlbumEntry).
+
+RecordKind = Type (
+    RecRegister Account
+  | RecPublish ImageRev
+  | RecRevise ImageRev
+  | RecPublishAlbum AlbumEntry
+  | RecTombstone TombstoneEntry
+).
+
+SignedRecord = Record {
+  v : String,
+  payload : RecordKind,
+  sig : String
+}.
+
+Catalogue = Record {
+  accounts : M.SortedMap String Account,
+  handles : M.SortedMap String String,
+  images : M.SortedMap String ImageEntry,
+  albums : M.SortedMap String AlbumEntry,
+  tombstones : M.SortedMap String TombstoneEntry,
+  recordCount : Int
+}.
+
+emptyCatalogue : Catalogue .
+emptyCatalogue = {
+  accounts = M.empty S.compare,
+  handles = M.empty S.compare,
+  images = M.empty S.compare,
+  albums = M.empty S.compare,
+  tombstones = M.empty S.compare,
+  recordCount = 0
+}.
+
+# ---- validation helpers ------------------------------------------------------
+
+validId : String -> Bool .
+validId s =
+  n = strlen s;
+  n >= 1 and n <= 64 and S.allChars isIdChar s.
+
+isIdChar : Int -> Bool .
+isIdChar c =
+  (c >= 97 and c <= 122) or (c >= 65 and c <= 90) or
+  (c >= 48 and c <= 57) or c == 45 or c == 95.
+
+validHandle : String -> Bool .
+validHandle s =
+  n = strlen s;
+  n >= 1 and n <= 32 and S.allChars isHandleChar s.
+
+isHandleChar : Int -> Bool .
+isHandleChar c =
+  (c >= 97 and c <= 122) or (c >= 48 and c <= 57) or c == 45 or c == 95.
+
+validVisibility : String -> Bool .
+validVisibility v = v == "public" or v == "unlisted".
+
+extForMime : String -> String .
+extForMime mime =
+  if mime == "image/png" then "png"
+  else if mime == "image/jpeg" then "jpg"
+  else if mime == "image/webp" then "webp"
+  else "bin".
+
+logPath : String -> String .
+logPath root = P.join root "control.log".
+
+# ---- JSON encoding (canonical) -----------------------------------------------
+
+variantToJson : Variant -> J.Value .
+variantToJson v = J.object [
+  ("bytes", J.Integer v.bytes),
+  ("hash", J.Text v.hash),
+  ("height", J.Integer v.height),
+  ("mime", J.Text v.mime),
+  ("width", J.Integer v.width)].
+
+payloadToJson : RecordKind -> J.Value .
+payloadToJson rec = case rec of
+    RecRegister a -> J.object [
+      ("bio", J.Text a.bio),
+      ("handle", J.Text a.handle),
+      ("kind", J.Text "Register"),
+      ("pubkey", J.Text a.pubkey),
+      ("ts", J.Integer a.ts)]
+  | RecPublish img -> J.object [
+      ("description", J.Text img.description),
+      ("ext", J.Text img.ext),
+      ("full", variantToJson img.full),
+      ("height", J.Integer img.height),
+      ("id", J.Text img.id),
+      ("kind", J.Text "Publish"),
+      ("mime", J.Text img.mime),
+      ("preview", case img.preview of O.None -> J.Null | O.Some pv -> variantToJson pv),
+      ("pubkey", J.Text img.pubkey),
+      ("rev", J.Integer img.rev),
+      ("tags", J.strings img.tags),
+      ("thumb", variantToJson img.thumb),
+      ("title", J.Text img.title),
+      ("ts", J.Integer img.ts),
+      ("visibility", J.Text img.visibility),
+      ("width", J.Integer img.width)]
+  | RecRevise img -> J.object [
+      ("description", J.Text img.description),
+      ("ext", J.Text img.ext),
+      ("full", variantToJson img.full),
+      ("height", J.Integer img.height),
+      ("id", J.Text img.id),
+      ("kind", J.Text "Revise"),
+      ("mime", J.Text img.mime),
+      ("prev", J.Text img.prev),
+      ("preview", case img.preview of O.None -> J.Null | O.Some pv -> variantToJson pv),
+      ("pubkey", J.Text img.pubkey),
+      ("rev", J.Integer img.rev),
+      ("tags", J.strings img.tags),
+      ("thumb", variantToJson img.thumb),
+      ("title", J.Text img.title),
+      ("ts", J.Integer img.ts),
+      ("visibility", J.Text img.visibility),
+      ("width", J.Integer img.width)]
+  | RecPublishAlbum alb -> J.object [
+      ("cover", J.Text alb.cover),
+      ("description", J.Text alb.description),
+      ("id", J.Text alb.id),
+      ("items", J.strings alb.items),
+      ("kind", J.Text "PublishAlbum"),
+      ("pubkey", J.Text alb.pubkey),
+      ("tags", J.strings alb.tags),
+      ("title", J.Text alb.title),
+      ("ts", J.Integer alb.ts),
+      ("visibility", J.Text alb.visibility)]
+  | RecTombstone t -> J.object [
+      ("kind", J.Text "Tombstone"),
+      ("pubkey", J.Text t.pubkey),
+      ("reason", J.Text t.reason),
+      ("target", J.Text t.target),
+      ("target_kind", J.Text t.kind),
+      ("ts", J.Integer t.ts)].
+
+signingMessage : RecordKind -> String .
+signingMessage rec = "{recordVersion}\n{J.render (payloadToJson rec)}".
+
+pubkeyOf : RecordKind -> String .
+pubkeyOf rec = case rec of
+    RecRegister a -> a.pubkey
+  | RecPublish img -> img.pubkey
+  | RecRevise img -> img.pubkey
+  | RecPublishAlbum alb -> alb.pubkey
+  | RecTombstone t -> t.pubkey.
+
+signRecord : String -> RecordKind -> Result SignedRecord String .
+signRecord seedHex rec =
+  case Crypto.publicKeyHex seedHex of
+    Err why -> Err why
+  | Ok pubHex ->
+      if pubHex != pubkeyOf rec then Err "log: record pubkey does not match signing key"
+      else case Crypto.signHex seedHex (signingMessage rec) of
+        Err why -> Err why
+      | Ok sigHex -> Ok { v = recordVersion, payload = rec, sig = sigHex }.
+
+verifyRecord : SignedRecord -> Result Unit String .
+verifyRecord sr =
+  if sr.v != recordVersion then Err "unsupported record version: {sr.v}"
+  else
+    pub = pubkeyOf sr.payload;
+    if Crypto.verifyHex pub (signingMessage sr.payload) sr.sig then Ok Unit
+    else Err "invalid Ed25519 signature for pubkey {S.left 12 pub}".
+
+encodeSignedRecord : SignedRecord -> String .
+encodeSignedRecord sr =
+  J.render (J.object [
+    ("payload", payloadToJson sr.payload),
+    ("sig", J.Text sr.sig),
+    ("v", J.Text sr.v)]).
+
+# ---- JSON decoding -----------------------------------------------------------
+
+variantFromJson : J.Value -> Result Variant String .
+variantFromJson v =
+  case (J.stringField "hash" v, J.intField "width" v, J.intField "height" v, J.intField "bytes" v, J.stringField "mime" v) of
+    (O.Some h, O.Some w, O.Some ht, O.Some b, O.Some m) ->
+      if not (Store.validHash h) then Err "variant hash is invalid: {h}"
+      else if w <= 0 or ht <= 0 or b <= 0 then Err "variant dimensions/bytes must be positive"
+      else Ok { hash = h, width = w, height = ht, bytes = b, mime = m }
+  | _ -> Err "variant missing required fields".
+
+optVariantFromJson : String -> J.Value -> Result (O.Option Variant) String .
+optVariantFromJson key v = case J.field key v of
+    O.None -> Ok O.None
+  | O.Some J.Null -> Ok O.None
+  | O.Some inner -> (case variantFromJson inner of Ok pv -> Ok (O.Some pv) | Err why -> Err why).
+
+imageRevFromJson : Bool -> J.Value -> Result ImageRev String .
+imageRevFromJson isRevise v =
+  id = J.stringOr "" "id" v;
+  rev = J.intOr 0 "rev" v;
+  pub = J.stringOr "" "pubkey" v;
+  title = J.stringOr "" "title" v;
+  vis = J.stringOr "" "visibility" v;
+  mime = J.stringOr "" "mime" v;
+  w = J.intOr 0 "width" v;
+  h = J.intOr 0 "height" v;
+  ts = J.intOr (0 - 1) "ts" v;
+  if not (validId id) then Err "invalid image id: {id}"
+  else if strlen pub == 0 or strlen mime == 0 or ts < 0 or w <= 0 or h <= 0 then Err "image record missing required fields"
+  else if not (validVisibility vis) then Err "invalid visibility: {vis}"
+  else if rev < 1 then Err "invalid revision: {rev}"
+  else
+    prev = J.stringOr "" "prev" v;
+    if isRevise and prev == "" then Err "Revise record missing prev hash"
+    else case (J.field "thumb" v, J.field "full" v, optVariantFromJson "preview" v) of
+      (O.Some tv, O.Some fv, Ok optPv) -> (case (variantFromJson tv, variantFromJson fv) of
+          (Ok thumb, Ok full) -> Ok {
+              id = id, rev = rev, prev = prev, pubkey = pub, title = title,
+              description = J.stringOr "" "description" v,
+              tags = J.stringListField "tags" v,
+              visibility = vis, mime = mime,
+              ext = J.stringOr (extForMime mime) "ext" v,
+              width = w, height = h,
+              thumb = thumb, preview = optPv, full = full, ts = ts }
+        | (Err why, _) -> Err "thumb: {why}"
+        | (_, Err why) -> Err "full: {why}")
+    | (_, _, Err why) -> Err "preview: {why}"
+    | _ -> Err "image record missing thumb or full variant".
+
+payloadFromJson : J.Value -> Result RecordKind String .
+payloadFromJson v =
+  case J.stringField "kind" v of
+    O.None -> Err "payload missing kind"
+  | O.Some "Register" -> (case (J.stringField "handle" v, J.stringField "pubkey" v, J.intField "ts" v) of
+        (O.Some handle, O.Some pub, O.Some ts) ->
+          if not (validHandle handle) then Err "invalid handle: {handle}"
+          else Ok (RecRegister { handle = handle, pubkey = pub, bio = J.stringOr "" "bio" v, ts = ts })
+      | _ -> Err "Register missing required fields")
+  | O.Some "Publish" -> (case imageRevFromJson False v of Ok r -> Ok (RecPublish r) | Err why -> Err why)
+  | O.Some "Revise" -> (case imageRevFromJson True v of Ok r -> Ok (RecRevise r) | Err why -> Err why)
+  | O.Some "PublishAlbum" -> (case (J.stringField "id" v, J.stringField "pubkey" v, J.stringField "title" v,
+        J.stringField "visibility" v, J.stringField "cover" v, J.intField "ts" v) of
+        (O.Some id, O.Some pub, O.Some title, O.Some vis, O.Some cover, O.Some ts) ->
+          if not (validId id) then Err "invalid album id: {id}"
+          else if not (validVisibility vis) then Err "invalid album visibility: {vis}"
+          else Ok (RecPublishAlbum {
+              id = id, pubkey = pub, title = title,
+              description = J.stringOr "" "description" v,
+              tags = J.stringListField "tags" v,
+              visibility = vis, cover = cover,
+              items = J.stringListField "items" v, ts = ts })
+      | _ -> Err "PublishAlbum missing required fields")
+  | O.Some "Tombstone" -> (case (J.stringField "target" v, J.stringField "target_kind" v,
+        J.stringField "pubkey" v, J.intField "ts" v) of
+        (O.Some target, O.Some tk, O.Some pub, O.Some ts) ->
+          if not (validId target) then Err "invalid tombstone target: {target}"
+          else if tk != "image" and tk != "album" then Err "invalid tombstone target_kind: {tk}"
+          else Ok (RecTombstone { target = target, kind = tk, pubkey = pub, reason = J.stringOr "" "reason" v, ts = ts })
+      | _ -> Err "Tombstone missing required fields")
+  | O.Some other -> Err "unknown record kind: {other}".
+
+decodeSignedRecord : String -> Result SignedRecord String .
+decodeSignedRecord line =
+  case J.parse line of
+    Err why -> Err "json: {why}"
+  | Ok v -> (case (J.stringField "v" v, J.field "payload" v, J.stringField "sig" v) of
+        (O.Some ver, O.Some pv, O.Some sig) -> (case payloadFromJson pv of
+            Err why -> Err why
+          | Ok payload -> Ok { v = ver, payload = payload, sig = sig })
+      | _ -> Err "signed record missing v, payload, or sig").
+
+# ---- applying records to Catalogue -------------------------------------------
+
+applyRecord : List String -> Catalogue -> SignedRecord -> Result Catalogue String .
+applyRecord operators cat sr =
+  case verifyRecord sr of
+    Err why -> Err why
+  | Ok _ ->
+      case sr.payload of
+        RecRegister acc -> (case M.get acc.handle cat.handles of
+            O.Some existingPub ->
+              if existingPub != acc.pubkey then Err "handle @{acc.handle} is already registered"
+              else Ok { cat | accounts = M.insert acc.pubkey acc cat.accounts, recordCount = cat.recordCount + 1 }
+          | O.None ->
+              Ok { cat |
+                accounts = M.insert acc.pubkey acc cat.accounts,
+                handles = M.insert acc.handle acc.pubkey cat.handles,
+                recordCount = cat.recordCount + 1 })
+      | RecPublish img ->
+          if M.member img.id cat.images or M.member img.id cat.tombstones then
+            Err "image id {img.id} already exists"
+          else
+            entry = { id = img.id, latest = img, revisions = [img] };
+            Ok { cat | images = M.insert img.id entry cat.images, recordCount = cat.recordCount + 1 }
+      | RecRevise img ->
+          if M.member img.id cat.tombstones then Err "image {img.id} is tombstoned"
+          else (case M.get img.id cat.images of
+            O.None -> Err "cannot revise unknown image {img.id}"
+          | O.Some existing ->
+              if existing.latest.pubkey != img.pubkey and not (L.member img.pubkey operators) then
+                Err "pubkey not authorized to revise image {img.id}"
+              else if img.rev != existing.latest.rev + 1 then
+                Err "expected revision {existing.latest.rev + 1}, got {img.rev}"
+              else
+                entry = { id = img.id, latest = img, revisions = L.append existing.revisions [img] };
+                Ok { cat | images = M.insert img.id entry cat.images, recordCount = cat.recordCount + 1 })
+      | RecPublishAlbum alb ->
+          if M.member alb.id cat.tombstones then Err "album {alb.id} is tombstoned"
+          else (case M.get alb.id cat.albums of
+            O.Some existing ->
+              if existing.pubkey != alb.pubkey and not (L.member alb.pubkey operators) then
+                Err "pubkey not authorized to update album {alb.id}"
+              else Ok { cat | albums = M.insert alb.id alb cat.albums, recordCount = cat.recordCount + 1 }
+          | O.None ->
+              Ok { cat | albums = M.insert alb.id alb cat.albums, recordCount = cat.recordCount + 1 })
+      | RecTombstone t ->
+          allowed =
+            L.member t.pubkey operators or
+            (if t.kind == "image" then
+               case M.get t.target cat.images of O.Some e -> e.latest.pubkey == t.pubkey | O.None -> False
+             else
+               case M.get t.target cat.albums of O.Some a -> a.pubkey == t.pubkey | O.None -> False);
+          if not allowed then Err "pubkey not authorized to tombstone {t.kind} {t.target}"
+          else
+            images2 = if t.kind == "image" then M.remove t.target cat.images else cat.images;
+            albums2 = if t.kind == "album" then M.remove t.target cat.albums else cat.albums;
+            Ok { cat |
+              images = images2,
+              albums = albums2,
+              tombstones = M.insert t.target t cat.tombstones,
+              recordCount = cat.recordCount + 1 }.
+
+# ---- disk persistence --------------------------------------------------------
+
+loadCatalogue : List String -> String -> Result Catalogue String .
+loadCatalogue operators root =
+  path = logPath root;
+  if not (F.exists path) then Ok emptyCatalogue
+  else case F.readText path of
+    Err why -> Err "read control log: {why}"
+  | Ok text ->
+      lines = L.filter (fn l -> strlen (S.trim l) > 0) (S.split "\n" text);
+      replayLines operators emptyCatalogue lines 1.
+
+replayLines : List String -> Catalogue -> (lines : List String | measure lines) -> Int -> Result Catalogue String .
+replayLines operators cat lines lineNo = case lines of
+    Nil -> Ok cat
+  | line :: rest -> (case decodeSignedRecord line of
+        Err why -> Err "control.log:{lineNo}: {why}"
+      | Ok sr -> (case applyRecord operators cat sr of
+            Err why -> Err "control.log:{lineNo}: {why}"
+          | Ok cat2 -> replayLines operators cat2 rest (lineNo + 1))).
+
+appendRecord : List String -> String -> SignedRecord -> Result Catalogue String .
+appendRecord operators root sr =
+  case loadCatalogue operators root of
+    Err why -> Err why
+  | Ok cat -> (case applyRecord operators cat sr of
+        Err why -> Err why
+      | Ok cat2 ->
+          path = logPath root;
+          line = "{encodeSignedRecord sr}\n";
+          case F.create root of
+            Err why -> Err "create {root}: {why}"
+          | Ok _ -> (case F.appendText path line of
+              Err why -> Err "append control log: {why}"
+            | Ok _ -> Ok cat2)).
+
+# ---- queries & derived views -------------------------------------------------
+
+isTombstoned : Catalogue -> String -> Bool .
+isTombstoned cat id = M.member id cat.tombstones.
+
+getImage : Catalogue -> String -> O.Option ImageEntry .
+getImage cat id = M.get id cat.images.
+
+getImageRev : Catalogue -> String -> Int -> O.Option ImageRev .
+getImageRev cat id rev =
+  case M.get id cat.images of
+    O.None -> O.None
+  | O.Some entry -> L.find (fn r -> r.rev == rev) entry.revisions.
+
+getAlbum : Catalogue -> String -> O.Option AlbumEntry .
+getAlbum cat id = M.get id cat.albums.
+
+handleForPubkey : Catalogue -> String -> String .
+handleForPubkey cat pub =
+  case M.get pub cat.accounts of
+    O.Some acc -> "@{acc.handle}"
+  | O.None -> S.left 10 pub.
+
+# IDs of images that belong to at least one live public album (hidden from top-level feed
+# so each upload batch appears once as an album card).
+albumMemberIds : Catalogue -> M.SortedMap String Bool .
+albumMemberIds cat =
+  albs = M.values cat.albums;
+  L.fold (fn m alb ->
+    if alb.visibility != "public" then m
+    else L.fold (fn m2 id -> M.insert id True m2) m alb.items) (M.empty S.compare) albs.
+
+feedTs : FeedItem -> Int .
+feedTs item = case item of
+    FeedImage e -> e.latest.ts
+  | FeedAlbum a -> a.ts.
+
+feedId : FeedItem -> String .
+feedId item = case item of
+    FeedImage e -> e.id
+  | FeedAlbum a -> a.id.
+
+compareFeed : Bool -> FeedItem -> FeedItem -> Ord.Ordering .
+compareFeed oldest a b =
+  ta = feedTs a;
+  tb = feedTs b;
+  cmp = if oldest then Ord.int ta tb else Ord.int tb ta;
+  case cmp of
+    Ord.Equal -> S.compare (feedId a) (feedId b)
+  | other -> other.
+
+publicFeed : Catalogue -> Bool -> List FeedItem .
+publicFeed cat oldest =
+  members = albumMemberIds cat;
+  imgs = L.filterMap (fn e ->
+    if e.latest.visibility == "public" and not (M.member e.id members) then O.Some (FeedImage e)
+    else O.None) (M.values cat.images);
+  albs = L.filterMap (fn a ->
+    if a.visibility == "public" then O.Some (FeedAlbum a)
+    else O.None) (M.values cat.albums);
+  L.sortWith (compareFeed oldest) (L.append imgs albs).
+
+tagFeed : Catalogue -> String -> Bool -> List FeedItem .
+tagFeed cat tag oldest =
+  want = S.toLower tag;
+  imgs = L.filterMap (fn e ->
+    if e.latest.visibility == "public" and L.any (fn t -> S.toLower t == want) e.latest.tags then O.Some (FeedImage e)
+    else O.None) (M.values cat.images);
+  albs = L.filterMap (fn a ->
+    if a.visibility == "public" and L.any (fn t -> S.toLower t == want) a.tags then O.Some (FeedAlbum a)
+    else O.None) (M.values cat.albums);
+  L.sortWith (compareFeed oldest) (L.append imgs albs).
+
+handleFeed : Catalogue -> String -> Bool -> O.Option (List FeedItem) .
+handleFeed cat handle oldest =
+  case M.get handle cat.handles of
+    O.None -> O.None
+  | O.Some pub ->
+      imgs = L.filterMap (fn e ->
+        if e.latest.visibility == "public" and e.latest.pubkey == pub then O.Some (FeedImage e)
+        else O.None) (M.values cat.images);
+      albs = L.filterMap (fn a ->
+        if a.visibility == "public" and a.pubkey == pub then O.Some (FeedAlbum a)
+        else O.None) (M.values cat.albums);
+      O.Some (L.sortWith (compareFeed oldest) (L.append imgs albs)).
+
+# All blob hashes referenced by live (non-tombstoned) images and their revisions.
+referencedHashes : Catalogue -> List String .
+referencedHashes cat =
+  entries = M.values cat.images;
+  L.unique (L.concatMap (fn e -> L.concatMap revHashes e.revisions) entries).
+
+revHashes : ImageRev -> List String .
+revHashes r =
+  base = [r.thumb.hash, r.full.hash];
+  case r.preview of
+    O.None -> base
+  | O.Some pv -> pv.hash :: base.
