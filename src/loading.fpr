@@ -9,10 +9,11 @@ css = strJoin "\n" [
   rule "html[data-loading] #ip-loading" "display:flex;align-items:center;gap:9px",
   rule "html[data-loading]::before" "content:'';position:fixed;inset:0 0 auto;height:3px;z-index:2147483647;background:linear-gradient(90deg,#477ab0,#92e4ff,#477ab0);background-size:200% 100%;animation:ip-sweep 1.1s linear infinite;pointer-events:none",
   rule "[data-photo]" "position:relative;isolation:isolate",
-  rule "[data-photo]:has(img:not([data-ready]))::before" "content:'';position:absolute;inset:0;z-index:5;background:linear-gradient(105deg,#161e2a 30%,#29374a 48%,#161e2a 66%);background-size:250% 100%;animation:ip-sweep 1.6s ease-in-out infinite;pointer-events:none",
-  rule "#ip-loading::before,[data-photo]:has(img:not([data-ready]))::after" "content:'';width:16px;height:16px;border-radius:50%;border:2px solid #92cfff44;border-top-color:#97dbff;animation:ip-spin .8s linear infinite",
-  rule "[data-photo]:has(img:not([data-ready]))::after" "position:absolute;inset:0;margin:auto;z-index:6;pointer-events:none",
-  rule "[data-photo]:has(img[data-ready=error])::after" "content:'Image failed to load';position:absolute;inset:0;display:grid;place-items:center;background:#171f2d;color:#ffd2c7;font:500 14px system-ui;z-index:7;border:none;width:auto;height:auto;border-radius:0;animation:none;pointer-events:none",
+  rule "html[data-feedback] [data-photo]:has(img:not([data-ready]))::before" "content:'';position:absolute;inset:0;z-index:5;background:linear-gradient(105deg,#161e2a 30%,#29374a 48%,#161e2a 66%);background-size:250% 100%;animation:ip-sweep 1.6s ease-in-out infinite;pointer-events:none",
+  rule "#ip-loading::before,html[data-feedback] [data-photo]:has(img:not([data-ready]))::after" "content:'';width:16px;height:16px;border-radius:50%;border:2px solid #92cfff44;border-top-color:#97dbff;animation:ip-spin .8s linear infinite",
+  rule "html[data-feedback] [data-photo]:has(img:not([data-ready]))::after" "position:absolute;inset:0;margin:auto;z-index:6;pointer-events:none",
+  rule "html[data-feedback] [data-photo]:has(img[data-ready=error])::after" "content:'Image failed to load';position:absolute;inset:0;display:grid;place-items:center;background:#171f2d;color:#ffd2c7;font:500 14px system-ui;z-index:7;border:none;width:auto;height:auto;border-radius:0;animation:none;pointer-events:none",
+  rule "html[data-feedback] [data-diagnostics=on] [data-photo]:has(img:not([data-ready]))::before" "content:attr(data-detail);display:grid;place-items:center;padding-top:56px;color:#eef6ff;font:500 12px system-ui;text-align:center;box-sizing:border-box",
   rule "@keyframes ip-sweep" (rule "from" "background-position:100% 0" + rule "to" "background-position:-100% 0"),
   rule "@keyframes ip-spin" (rule "to" "transform:rotate(360deg)"),
   rule "@media (prefers-reduced-motion:reduce)" (rule "html[data-loading]::before,#ip-loading::before,[data-photo]::before,[data-photo]::after" "animation:none!important")].
@@ -27,12 +28,29 @@ attr obj name = m obj "getAttribute" [t name].
 
 script u = JS.program [JS.Strict, JS.Do (JS.Call (JS.Function Nil [
   JS.Const "doc" (f (n "document") "documentElement"),
+  JS.Do (m (n "doc") "setAttribute" [t "data-feedback",t ""]),
   JS.Const "notice" (m (n "document") "createElement" [t "div"]),
   JS.Assign (f (n "notice") "id") (t "ip-loading"),
   JS.Do (m (n "notice") "setAttribute" [t "role", t "status"]),
   JS.Do (m (f (n "document") "body") "appendChild" [n "notice"]),
   JS.Let "timer" JS.Null,
   JS.Let "target" JS.Null,
+  JS.Let "started" (JS.Number 0),
+  JS.Let "labelText" (t ""),
+  JS.Define "elapsed" ["since"] [
+    JS.Return (JS.Binary JS.Add (m (JS.Binary JS.Divide (JS.Binary JS.Subtract (m (n "performance") "now" Nil) (n "since")) (JS.Number 1000)) "toFixed" [JS.Number 1]) (t " s"))],
+  JS.Define "details" Nil [
+    JS.Const "diagnostics" (m (n "document") "querySelector" [t "[data-diagnostics=on]"]),
+    JS.If (JS.Unary JS.Not (n "diagnostics")) [JS.ReturnVoid] Nil,
+    JS.If (JS.Binary JS.And (n "target") (JS.Binary JS.Less (JS.Binary JS.Subtract (m (n "performance") "now" Nil) (n "started")) (JS.Number 15000))) [
+      JS.Assign (f (n "notice") "textContent") (JS.Binary JS.Add (JS.Binary JS.Add (n "labelText") (t " Server response · ")) (JS.Call (n "elapsed") [n "started"]))] Nil,
+    JS.ForOf "img" (m (n "diagnostics") "querySelectorAll" [t "[data-photo] img:not([data-ready])"]) [
+      JS.Const "box" (m (n "img") "closest" [t "[data-photo]"]),
+      JS.Do (m (n "box") "setAttribute" [t "data-detail", JS.Binary JS.Add
+        (JS.Choose (JS.Binary JS.Equal (f (n "img") "loading") (t "lazy")) (t "Thumbnail · ") (t "Image · "))
+        (JS.Call (n "elapsed") [JS.Binary JS.Or (f (n "img") "_waitingSince") (m (n "performance") "now" Nil)])])],
+    JS.ReturnVoid],
+  JS.Do (JS.Call (n "setInterval") [n "details", JS.Number 500]),
   JS.Define "finish" Nil [
     run "clearTimeout" [n "timer"],
     JS.Assign (n "target") JS.Null,
@@ -41,8 +59,11 @@ script u = JS.program [JS.Strict, JS.Do (JS.Call (JS.Function Nil [
   JS.Define "start" ["path","label"] [
     run "finish" Nil,
     JS.Assign (n "target") (n "path"),
+    JS.Assign (n "started") (m (n "performance") "now" Nil),
+    JS.Assign (n "labelText") (n "label"),
     JS.Do (m (n "doc") "setAttribute" [t "data-loading", t ""]),
     JS.Assign (f (n "notice") "textContent") (n "label"),
+    run "details" Nil,
     JS.Assign (n "timer") (JS.Call (n "setTimeout") [JS.Function Nil [
       JS.Assign (f (n "notice") "textContent") (t "Still waiting. Try refreshing."),
       JS.Assign (n "timer") (JS.Call (n "setTimeout") [n "finish", JS.Number 6000])], JS.Number 15000])],
@@ -73,6 +94,9 @@ script u = JS.program [JS.Strict, JS.Do (JS.Call (JS.Function Nil [
   # enter the DOM or change source, including locally swapped quick views.
   JS.Define "checkImage" ["img"] [
     JS.If (JS.Unary JS.Not (JS.Binary JS.InstanceOf (n "img") (n "HTMLImageElement"))) [JS.ReturnVoid] Nil,
+    JS.If (JS.Binary JS.NotEqual (f (n "img") "_lastSource") (f (n "img") "src")) [
+      JS.Assign (f (n "img") "_lastSource") (f (n "img") "src"),
+      JS.Assign (f (n "img") "_waitingSince") (m (n "performance") "now" Nil)] Nil,
     JS.If (f (n "img") "complete")
       [JS.Do (m (n "img") "setAttribute" [t "data-ready", JS.Choose (f (n "img") "naturalWidth") (t "ok") (t "error")])]
       [JS.Do (m (n "img") "removeAttribute" [t "data-ready"])]],

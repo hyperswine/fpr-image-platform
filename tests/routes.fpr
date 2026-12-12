@@ -31,7 +31,7 @@ mkProj route cat ops pub = {
   ocr = Ocr.emptyIndex Unit,
   operators = ops,
   pubkey = pub,
-  screenUrl = "/",
+  screenUrl = "/", diagnostics = False,
   libraryOpen = False,
   keyError = "",
   uploadStatus = "",
@@ -159,13 +159,16 @@ main =
   partialListing = mustOk "partial listing" (Log.loadCatalogue [pubHex] tmpRoot);
   _ = mustOk "list all" (F.writeDurable policy (strJoin "\n" hashes));
   siteListed = mustOk "site listing" (Log.loadCatalogue [pubHex] tmpRoot);
+  withListing = App.refresh home;
   _ = F.remove policy;
+  withoutListing = App.refresh withListing;
   (start, prompt1) = App.update (Live.Msg 1 (App.PublishAlbum (S.dropLeft 3 albUrl))) b4;
   signPrompt = fn prompt -> mustOk "publication signature" (Crypto.signHex seedHex (strcat Log.signkeyPrefix (extractSignMsg prompt)));
   (part1, prompt2) = App.update (Live.Msg 1 (App.KeySigned pubHex (signPrompt prompt1))) start;
   (part2, prompt3) = App.update (Live.Msg 1 (App.KeySigned pubHex (signPrompt prompt2))) part1;
   during = mustOk "still unlisted" (Log.loadCatalogue [pubHex] tmpRoot);
   (published, _) = App.update (Live.Msg 1 (App.KeySigned pubHex (signPrompt prompt3))) part2;
+  withPublication = App.refresh withoutListing;
   after = mustOk "published" (Log.loadCatalogue [pubHex] tmpRoot);
   _ = F.removeAll tmpRoot;
 
@@ -174,6 +177,8 @@ main =
     Test.that "site listing covers only selected records" (case Log.publicFeed siteListed False of Log.FeedAlbum a :: Nil -> "/a/{a.id}" == albUrl | _ -> False),
     Test.that "gallery exposes loading targets" (S.contains "data-photo" galleryHtml and S.contains "data-screen" galleryHtml),
     Test.that "loading feedback ships with the viewer" (S.contains "ip-loading" scriptJs and S.contains "data-ready" scriptJs),
+    Test.that "navigation notices listing additions and removal" (Log.publicFeed withListing.cat False != Nil and Log.publicFeed withoutListing.cat False == Nil),
+    Test.that "navigation notices signed log changes" (Log.publicFeed withPublication.cat False == Log.publicFeed after False),
     Test.equal "upload default" "public" (App.project 1 m2).uploadVisibility,
     Test.that "unfinished album remains unlisted" (Log.publicFeed during False == Nil),
     Test.that "published album replays as one public item" (case Log.publicFeed after False of Log.FeedAlbum a :: Nil -> "/a/{a.id}" == albUrl | _ -> False),

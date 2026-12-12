@@ -179,6 +179,7 @@ Msg = Type (
   | SignUpload String
   | UploadReady String
   | UploadFailed String
+  | ToggleDiagnostics
   | ToggleVisibility
   | Copied String
   | CopyFailed String
@@ -199,6 +200,7 @@ Session = Record {
   sid : Int,
   route : Route,
   screenUrl : String,
+  diagnostics : Bool,
   pubkey : String,
   libraryOpen : Bool,
   keyError : String,
@@ -211,6 +213,7 @@ Session = Record {
 
 Model = Record {
   root : String,
+  verified : O.Option Log.Snapshot,
   operators : List String,
   cat : Log.Catalogue,
   ocr : Ocr.OcrIndex,
@@ -220,6 +223,7 @@ Model = Record {
 Proj = Record {
   route : Route,
   screenUrl : String,
+  diagnostics : Bool,
   cat : Log.Catalogue,
   ocr : Ocr.OcrIndex,
   operators : List String,
@@ -235,6 +239,7 @@ Proj = Record {
 initModel : String -> List String -> Log.Catalogue -> Model .
 initModel root operators cat = {
   root = root,
+  verified = O.None,
   operators = operators,
   cat = cat,
   ocr = Ocr.loadIndex root,
@@ -248,6 +253,7 @@ defaultSession : Int -> Session .
 defaultSession sid = {
   sid = sid,
   screenUrl = "/",
+  diagnostics = False,
   route = GalleryRoute "latest" 1 defaultPerPage "1",
   pubkey = "",
   libraryOpen = False,
@@ -382,17 +388,24 @@ update ev model = case ev of
 putSess : Session -> Model -> Model .
 putSess s model = { model | sessions = Live.sessionPut sessionSid s model.sessions }.
 
+refresh : Model -> Model .
+refresh model =
+  current = { model | ocr = Ocr.loadIndex model.root };
+  case Log.readSnapshot model.root of
+    Err _ -> current
+  | Ok snapshot ->
+      if model.verified == O.Some snapshot then current
+      else (case Log.verifySnapshot model.operators snapshot of
+          Err _ -> current
+        | Ok cat -> { current | verified = O.Some snapshot, cat = cat }).
+
 updateMsg : Int -> Session -> Msg -> Model -> (Model, List (Live.Cmd Msg)) .
 updateMsg sid s msg model = case msg of
     RouteTo url ->
-      cat2 = case Log.loadCatalogue model.operators model.root of Ok c -> c | Err _ -> model.cat;
-      ocr2 = Ocr.loadIndex model.root;
       s2 = { s | route = parseRoute url, screenUrl = url, lastCopied = "", uploadError = "" };
-      (putSess s2 { model | cat = cat2, ocr = ocr2 }, Nil)
-  | Reload ->
-      cat2 = case Log.loadCatalogue model.operators model.root of Ok c -> c | Err _ -> model.cat;
-      ocr2 = Ocr.loadIndex model.root;
-      ({ model | cat = cat2, ocr = ocr2 }, Nil)
+      (putSess s2 (refresh model), Nil)
+  | Reload -> (refresh model, Nil)
+  | ToggleDiagnostics -> (putSess { s | diagnostics = not s.diagnostics } model, Nil)
   | RunSearch rawQ ->
       q = S.trim rawQ;
       target = if strlen q == 0 then "/" else "/search?q={Enc.url q}&sort=latest&page=1&per_page={defaultPerPage}";
@@ -511,8 +524,8 @@ handleSigned sid s pub sig model = case s.pending of
         | Ok cat2 ->
             done = { s | uploadStatus = "", uploadError = "", keyError = "", pending = NoPending };
             if strlen destUrl > 0 then
-              (putSess { done | route = parseRoute destUrl, screenUrl = destUrl, lastCopied = "" } { model | cat = cat2 }, [Live.Navigate sid destUrl])
-            else (putSess done { model | cat = cat2 }, Nil)).
+              (putSess { done | route = parseRoute destUrl, screenUrl = destUrl, lastCopied = "" } { model | cat = cat2, verified = O.None }, [Live.Navigate sid destUrl])
+            else (putSess done { model | cat = cat2, verified = O.None }, Nil)).
 
 canPublishAlbum : String -> Log.AlbumEntry -> List Log.ImageEntry -> Bool .
 canPublishAlbum pub alb members =
@@ -525,6 +538,7 @@ project sid model =
   {
     route = s.route,
     screenUrl = s.screenUrl,
+    diagnostics = s.diagnostics,
     cat = model.cat,
     ocr = model.ocr,
     operators = model.operators,
@@ -578,7 +592,7 @@ pageTitle p = case p.route of
 viewTree : Proj -> G.Node .
 viewTree p =
   initQ = case p.route of SearchRoute q _ _ _ _ -> q | _ -> "";
-  UI.pageWith UI.night { UI.stack | gap = 4, pad = 4 } (G.Att "data-screen" p.screenUrl :: G.locals @Client { q = initQ, regHandle = "" }) [
+  UI.pageWith UI.night { UI.stack | gap = 4, pad = 4 } (G.Att "data-screen" p.screenUrl :: G.Att "data-diagnostics" (if p.diagnostics then "on" else "off") :: G.locals @Client { q = initQ, regHandle = "" }) [
     headerBar p,
     mainContent p].
 
@@ -595,6 +609,8 @@ headerBar p =
         G.utilities [G.Width (G.Px 280)]],
       UI.button { UI.btn | kind = UI.Plain, size = UI.Caption } [G.Att "data-search-action" "", G.sendWith @Msg RunSearch @Client.q] "Search"],
     UI.hstack { UI.stack | align = UI.Center, gap = 3, wrap = True } [
+      UI.button { UI.btn | kind = (if p.diagnostics then UI.Primary else UI.Quiet), size = UI.Caption }
+        [G.send @Msg ToggleDiagnostics, G.Att "aria-pressed" (if p.diagnostics then "true" else "false")] "Diagnostics",
       keyStatusPill p,
       UI.label { UI.txt | size = UI.Caption, tone = UI.Faint } "{p.cat.recordCount} records"]].
 
@@ -1068,7 +1084,9 @@ pageScript u =
 
 serveGallery : String -> String -> Int -> List String -> (Int -> Unit) -> Result String String .
 serveGallery root host port operators onReady =
-  case Log.loadCatalogue operators root of
+  case Log.readSnapshot root of
+    Err why -> Err why
+  | Ok snapshot -> (case Log.verifySnapshot operators snapshot of
     Err why -> Err "cannot load catalogue: {why}"
   | Ok cat ->
       hcfg = { root = root, operators = operators, maxBodyBytes = 26214400 };
@@ -1083,7 +1101,7 @@ serveGallery root host port operators onReady =
         ready = onReady,
         handlers = Handlers.makeHandlers hcfg };
       app = {
-        init = initModel root operators cat,
+        init = { (initModel root operators cat) | verified = O.Some snapshot },
         update = update,
         fields = Nil,
         codec = @Msg,
@@ -1096,4 +1114,4 @@ serveGallery root host port operators onReady =
         route = RouteTo,
         title = pageTitle,
         status = pageStatus };
-      Ok (Live.serveRoutedStatus cfg app).
+      Ok (Live.serveRoutedStatus cfg app)).

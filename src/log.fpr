@@ -547,21 +547,31 @@ applyRecord operators cat sr =
 
 # ---- disk persistence --------------------------------------------------------
 
-loadCatalogue : List String -> String -> Result Catalogue String .
-loadCatalogue operators root =
+# The live reader can reuse a verified catalogue only for identical inputs.
+# Writers and command-line checks always replay the log under their own policy.
+Snapshot = Record { text : String, policy : String }.
+
+readSnapshot : String -> Result Snapshot String .
+readSnapshot root =
   path = logPath root;
-  if not (F.exists path) then Ok emptyCatalogue
-  else case F.readText path of
+  policy = P.join root "public-listings.sha256";
+  case (if F.exists path then F.readText path else Ok "") of
     Err why -> Err "read control log: {why}"
-  | Ok text ->
-      lines = L.filter (fn l -> strlen (S.trim l) > 0) (S.split "\n" text);
-      policy = P.join root "public-listings.sha256";
-      case (if F.exists policy then F.readText policy else Ok "") of
-        Err why -> Err "read public listings: {why}"
-      | Ok content ->
-          listings = L.filter (fn h -> h != "") (S.split "\n" content);
-          if not (L.all Store.validHash listings) then Err "invalid public listing digest"
-          else replayLines operators listings emptyCatalogue lines 1.
+  | Ok text -> (case (if F.exists policy then F.readText policy else Ok "") of
+      Err why -> Err "read public listings: {why}"
+    | Ok content -> Ok { text = text, policy = content }).
+
+verifySnapshot : List String -> Snapshot -> Result Catalogue String .
+verifySnapshot operators snapshot =
+  lines = L.filter (fn l -> strlen (S.trim l) > 0) (S.split "\n" snapshot.text);
+  listings = L.filter (fn h -> h != "") (S.split "\n" snapshot.policy);
+  if not (L.all Store.validHash listings) then Err "invalid public listing digest"
+  else replayLines operators listings emptyCatalogue lines 1.
+
+loadCatalogue : List String -> String -> Result Catalogue String .
+loadCatalogue operators root = case readSnapshot root of
+    Err why -> Err why
+  | Ok snapshot -> verifySnapshot operators snapshot.
 
 # A local site listing is independent of the author's signature. Pin the exact
 # signed line, never an account or an ID. Only project verified first uploads.

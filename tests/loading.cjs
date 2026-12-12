@@ -47,6 +47,8 @@ async function check(browser) {
   assert.equal(await animation(), 'none');
   await Promise.race([ready, page.waitForTimeout(10000).then(() => { throw Error('live socket timeout'); })]);
 
+  await page.getByRole('button', {name: 'Diagnostics'}).click();
+  await page.locator('[data-diagnostics=on]').waitFor();
   const notice = page.locator('#ip-loading');
   const album = page.locator('a[href^="/a/"]').first();
   const albumPath = await album.getAttribute('href');
@@ -54,11 +56,12 @@ async function check(browser) {
   imageGate = new Promise(resolve => { releaseImages = resolve; });
   await album.click();
   await notice.waitFor();
-  assert.equal(await notice.textContent(), 'Loading…');
+  assert.match(await notice.textContent(), /Server response · [0-9.]+ s/);
   releaseFrames();
   await page.locator('[data-screen="' + albumPath + '"]').waitFor();
   await notice.waitFor({ state: 'hidden' });
   assert.equal(await animation(), 'ip-sweep');
+  await page.waitForFunction(() => document.querySelector('[data-photo][data-detail]'));
   releaseImages();
   await photo.locator('img[data-ready=ok]').waitFor();
 

@@ -10,6 +10,14 @@ Origin server, `std/live` gallery/viewer, and CLI tools for `image.cswine.cloud`
 - **Browser upload, signing & copy-link (`src/uploader.fpr`, `src/clipboard.fpr`, `std/signkey`)**: paste a screenshot (`Cmd+V` / `Ctrl+V`), drag-and-drop, or pick one or more files on `/` (multiple files create a batch album); the browser applies orientation, generates `thumb`/`preview`/`full` variants, hashes with SHA-256, uploads missing blobs to `/upload/`, signs records with an IndexedDB Ed25519 key (`std/signkey`), and navigates straight to `/i/<id>` or `/a/<id>` with one-click Copy Link / Image URL / Markdown / HTML buttons and signed browser Tombstoning (`410 Gone`).
 - **Interactive image viewer (`src/viewer.fpr`)**: owned pan/zoom stage (`G.own` + `std/javascript`) with fit-to-window (`0`), 1:1 actual pixels (`1`), pointer-centred wheel zoom, drag pan, `+`/`-` zoom, `/` search focus, `ArrowLeft`/`ArrowRight` navigation, Light/Dark/Checkerboard backdrops, nearest-neighbour (`pixelated`) toggle, live pixel/cursor readout, shareable detail links (`/i/<id>/v/<rev>?x=<px>&y=<px>&zoom=<factor>`), and revision comparison slider (`/i/<id>/v/<rev>?compare=<otherRev>`).
 
+## Loading feedback
+
+The Diagnostics button adds elapsed wait times to navigation and image
+placeholders in this session. The browser handles image completion, cache
+hits and failures separately from the page update. Navigation reuses the
+verified catalogue only while the signed log and site listing file have
+identical contents. Writers still verify from disk under the writer lock.
+
 ## Mobile photo uploads
 
 The browser renders oriented images before uploading. Canvas encoders can still insert EXIF, so the browser sends `X-Image-Normalize: exif-v1` on each variant PUT. The signed batch covers the transmitted bytes. The server removes JPEG APP1 Exif segments, PNG eXIf chunks and WebP EXIF chunks and flags before validating and storing the result. No pixel re-encoding is needed on the server. The browser uses the returned hash and size for every matching variant before signing the publication. Clients without this header retain strict matching and must send EXIF-free bytes. This operation targets EXIF, not arbitrary embedded text or XMP.
