@@ -17,6 +17,7 @@ Store = use "store".
 Handlers = use "http_handlers".
 Clip = use "clipboard".
 Up = use "uploader".
+Viewer = use "viewer".
 Keys = use "std/signkey".
 Live = use "std/live".
 LJ = use "std/livejs".
@@ -35,10 +36,20 @@ P = use "std/path".
 
 # ---- routing & URL state -----------------------------------------------------
 
+ViewerParams = Record {
+  x : O.Option Int,
+  y : O.Option Int,
+  zoom : O.Option String,
+  compare : O.Option Int
+}.
+
+emptyViewerParams : ViewerParams .
+emptyViewerParams = { x = O.None, y = O.None, zoom = O.None, compare = O.None }.
+
 Route = Type (
     GalleryRoute String Int Int String
   | SearchRoute String String Int Int String
-  | ImageRoute String (O.Option Int)
+  | ImageRoute String (O.Option Int) ViewerParams
   | AlbumRoute String
   | TagRoute String String Int Int String
   | HandleRoute String String Int Int String
@@ -63,7 +74,7 @@ parseRoute url =
   else if path == "/search" then
     q = paramOr "q" "" params;
     SearchRoute q sort page perPage seed
-  else if S.startsWith "/i/" path then parseImageRoute (S.dropLeft 3 path)
+  else if S.startsWith "/i/" path then parseImageRoute (S.dropLeft 3 path) params
   else if S.startsWith "/a/" path then
     id = S.dropLeft 3 path;
     if Log.validId id then AlbumRoute id else NotFoundRoute path
@@ -76,20 +87,29 @@ parseRoute url =
     if Log.validHandle handle then HandleRoute handle sort page perPage seed else NotFoundRoute path
   else NotFoundRoute path.
 
-parseImageRoute : String -> Route .
-parseImageRoute rest =
+parseViewerParams : List (String, String) -> ViewerParams .
+parseViewerParams params = {
+  x = paramOptInt "x" params,
+  y = paramOptInt "y" params,
+  zoom = paramOptStr "zoom" params,
+  compare = paramOptPosInt "compare" params
+}.
+
+parseImageRoute : String -> List (String, String) -> Route .
+parseImageRoute rest params =
+  vp = parseViewerParams params;
   parts = S.split "/" rest;
   case parts of
     Nil -> NotFoundRoute "/i/{rest}"
   | id :: tail -> (case tail of
-      Nil -> if Log.validId id then ImageRoute id O.None else NotFoundRoute "/i/{rest}"
+      Nil -> if Log.validId id then ImageRoute id O.None vp else NotFoundRoute "/i/{rest}"
     | tag :: more -> (case more of
         Nil -> NotFoundRoute "/i/{rest}"
       | revStr :: extra -> (case extra of
           Nil ->
             if tag != "v" or not (Log.validId id) then NotFoundRoute "/i/{rest}"
             else (case S.toInt revStr of
-                Ok n -> if n >= 1 then ImageRoute id (O.Some n) else NotFoundRoute "/i/{rest}"
+                Ok n -> if n >= 1 then ImageRoute id (O.Some n) vp else NotFoundRoute "/i/{rest}"
               | Err _ -> NotFoundRoute "/i/{rest}")
         | _ :: _ -> NotFoundRoute "/i/{rest}"))).
 
@@ -97,6 +117,21 @@ paramOr : String -> String -> List (String, String) -> String .
 paramOr name fallback params = case L.find (fn p -> case p of (k, _) -> k == name) params of
     O.Some (_, v) -> if strlen v == 0 then fallback else v
   | O.None -> fallback.
+
+paramOptStr : String -> List (String, String) -> O.Option String .
+paramOptStr name params = case L.find (fn p -> case p of (k, _) -> k == name) params of
+    O.Some (_, v) -> if strlen (S.trim v) == 0 then O.None else O.Some (S.trim v)
+  | O.None -> O.None.
+
+paramOptInt : String -> List (String, String) -> O.Option Int .
+paramOptInt name params = case L.find (fn p -> case p of (k, _) -> k == name) params of
+    O.Some (_, v) -> (case S.toInt v of Ok n -> O.Some n | Err _ -> O.None)
+  | O.None -> O.None.
+
+paramOptPosInt : String -> List (String, String) -> O.Option Int .
+paramOptPosInt name params = case paramOptInt name params of
+    O.Some n -> if n >= 1 then O.Some n else O.None
+  | O.None -> O.None.
 
 paramIntOr : String -> Int -> List (String, String) -> Int .
 paramIntOr name fallback params = case L.find (fn p -> case p of (k, _) -> k == name) params of
@@ -453,7 +488,7 @@ pageStatus p = case p.route of
     GalleryRoute _ _ _ _ -> 200
   | SearchRoute _ _ _ _ _ -> 200
   | TagRoute _ _ _ _ _ -> 200
-  | ImageRoute id optRev ->
+  | ImageRoute id optRev _ ->
       if Log.isTombstoned p.cat id then 410
       else (case optRev of
           O.None -> (case Log.getImage p.cat id of O.Some _ -> 200 | O.None -> 404)
@@ -471,7 +506,7 @@ pageTitle p = case p.route of
   | SearchRoute q _ _ _ _ -> if strlen q > 0 then "Search: {q} — image.cswine.cloud" else "Search — image.cswine.cloud"
   | TagRoute tag _ _ _ _ -> "#{tag} — image.cswine.cloud"
   | HandleRoute handle _ _ _ _ -> "@{handle} — image.cswine.cloud"
-  | ImageRoute id _ ->
+  | ImageRoute id _ _ ->
       (case Log.getImage p.cat id of
           O.Some e -> "{e.latest.title} — image.cswine.cloud"
         | O.None -> if Log.isTombstoned p.cat id then "Removed — image.cswine.cloud" else "Not Found — image.cswine.cloud")
@@ -572,7 +607,7 @@ mainContent p = case p.route of
   | HandleRoute handle sort page perPage seed -> (case Log.handleFeedSorted p.cat handle sort seed of
         O.None -> problemCard "404 Not Found" "No uploader @{handle} was found."
       | O.Some items -> galleryView p.cat "@{handle}" "Uploads by @{handle}" "/@{handle}" "" sort page perPage seed items)
-  | ImageRoute id optRev -> imageView p id optRev
+  | ImageRoute id optRev vp -> imageView p id optRev vp
   | AlbumRoute id -> albumView p id
   | NotFoundRoute path -> problemCard "404 Not Found" "No page exists at {path}.".
 
@@ -689,8 +724,76 @@ pagerBar basePath q sort page perPage pages seed =
 
 # ---- image viewer (/i/<id> and /i/<id>/v/<rev>) ------------------------------
 
-imageView : Proj -> String -> O.Option Int -> G.Node .
-imageView p id optRev =
+adjacentImagesGo : String -> O.Option String -> (xs : List String | measure xs) -> (O.Option String, O.Option String) .
+adjacentImagesGo target prev xs = case xs of
+    Nil -> (O.None, O.None)
+  | id :: rest ->
+      if id == target then (prev, L.head rest)
+      else adjacentImagesGo target (O.Some id) rest.
+
+adjacentImages : Log.Catalogue -> String -> (O.Option String, O.Option String) .
+adjacentImages cat target =
+  ids = L.filterMap (fn item -> case item of Log.FeedImage e -> O.Some e.id | _ -> O.None) (Log.publicFeedSorted cat "latest" "0");
+  adjacentImagesGo target O.None ids.
+
+viewerToolbar : Log.ImageRev -> String -> ViewerParams -> G.Node .
+viewerToolbar rev sharePath vp =
+  hasDetail = O.isSome vp.x or O.isSome vp.y or O.isSome vp.zoom;
+  UI.hstack { UI.stack | justify = UI.Between, align = UI.Center, wrap = True, gap = 2 } [
+    UI.hstack { UI.stack | align = UI.Center, gap = 2, wrap = True } [
+      UI.button { UI.btn | kind = UI.Quiet, size = UI.Caption } (Viewer.actionAttr "fit") "Fit (0)",
+      UI.button { UI.btn | kind = UI.Quiet, size = UI.Caption } (Viewer.actionAttr "actual") "1:1 (1)",
+      UI.button { UI.btn | kind = UI.Quiet, size = UI.Caption } (Viewer.actionAttr "zoom-out") "−",
+      UI.button { UI.btn | kind = UI.Quiet, size = UI.Caption } (Viewer.actionAttr "zoom-in") "+",
+      UI.button { UI.btn | kind = UI.Quiet, size = UI.Caption } (Viewer.actionAttr "pixelated") "Pixelated",
+      UI.button { UI.btn | kind = UI.Quiet, size = UI.Caption } (Viewer.actionAttr "copy-detail") "Copy detail link",
+      if hasDetail then UI.link { UI.txt | size = UI.Caption, tone = UI.Accent } sharePath "Reset view" else UI.none Unit],
+    UI.hstack { UI.stack | align = UI.Center, gap = 2, wrap = True } [
+      UI.label { UI.txt | size = UI.Caption, tone = UI.Faint } "Backdrop:",
+      UI.button { UI.btn | kind = UI.Quiet, size = UI.Caption } (Viewer.backdropAttr "dark") "Dark",
+      UI.button { UI.btn | kind = UI.Quiet, size = UI.Caption } (Viewer.backdropAttr "light") "Light",
+      UI.button { UI.btn | kind = UI.Quiet, size = UI.Caption } (Viewer.backdropAttr "checker") "Checker",
+      UI.element "span" [Viewer.readoutAttr, G.utilities [G.Padding (G.Px 4)]] [
+        UI.label { UI.txt | size = UI.Caption, tone = UI.Muted } "{rev.width}×{rev.height} · fit"]]].
+
+panZoomStage : Log.ImageRev -> String -> ViewerParams -> G.Node .
+panZoomStage rev titleText vp =
+  stageProps = L.append (Viewer.stageAttrs rev.id rev.rev rev.width rev.height vp.x vp.y vp.zoom) [
+    G.utilities [
+      G.Position G.Relative, G.Width (G.Pct 100), G.Height (G.Vh 74),
+      G.Overflow G.OverflowHidden, G.Background (G.Rgb 14 16 20),
+      G.Radius (G.Px 8), G.Cursor G.PointerCursor]];
+  UI.element "div" stageProps [
+    UI.element "div" [Viewer.canvasAttr, G.utilities [G.Position G.Absolute, G.Top (G.Px 0), G.Left (G.Px 0)]] [
+      Media.image { Media.still | src = "/o/{rev.full.hash}", alt = titleText, width = rev.width, height = rev.height, fit = G.Contain, lazy = False } Nil]].
+
+compareStage : Log.ImageEntry -> Log.ImageRev -> Log.ImageRev -> String -> G.Node .
+compareStage entry rev other titleText =
+  stageProps = L.append (Viewer.compareStageAttr entry.id rev.rev other.rev) [
+    G.utilities [
+      G.Position G.Relative, G.Width (G.Pct 100), G.Height (G.Vh 74),
+      G.Overflow G.OverflowHidden, G.Background (G.Rgb 14 16 20),
+      G.Radius (G.Px 8), G.Display G.Flex, G.JustifyContent G.JustifyCenter, G.AlignItems G.AlignCenter]];
+  UI.vstack { UI.stack | gap = 3 } [
+    UI.hstack { UI.stack | justify = UI.Between, align = UI.Center, wrap = True, gap = 2 } [
+      UI.hstack { UI.stack | align = UI.Center, gap = 2 } [
+        UI.badge UI.Accent "Comparing v{rev.rev} (top) vs v{other.rev} (base)",
+        UI.link { UI.txt | size = UI.Caption, tone = UI.Muted } "/i/{entry.id}/v/{rev.rev}" "Exit compare"],
+      UI.hstack { UI.stack | align = UI.Center, gap = 2 } [
+        UI.label { UI.txt | size = UI.Caption, tone = UI.Muted } "v{other.rev}",
+        UI.element "input" (L.append Viewer.compareSliderAttrs [G.utilities [G.Width (G.Px 220)]]) Nil,
+        UI.label { UI.txt | size = UI.Caption, tone = UI.Muted } "v{rev.rev}"]],
+    UI.element "div" stageProps [
+      Media.image { Media.still | src = "/o/{other.full.hash}", alt = "{titleText} v{other.rev}", width = other.width, height = other.height, fit = G.Contain, lazy = False }
+        [G.utilities [G.MaxHeight (G.Vh 72), G.MaxWidth (G.Pct 100), G.Width G.Auto, G.Height G.Auto]],
+      UI.element "div" [Viewer.compareTopAttr, G.utilities [
+          G.Position G.Absolute, G.Top (G.Px 0), G.Right (G.Px 0), G.Bottom (G.Px 0), G.Left (G.Px 0),
+          G.Display G.Flex, G.JustifyContent G.JustifyCenter, G.AlignItems G.AlignCenter]] [
+        Media.image { Media.still | src = "/o/{rev.full.hash}", alt = "{titleText} v{rev.rev}", width = rev.width, height = rev.height, fit = G.Contain, lazy = False }
+          [G.utilities [G.MaxHeight (G.Vh 72), G.MaxWidth (G.Pct 100), G.Width G.Auto, G.Height G.Auto]]]]].
+
+imageView : Proj -> String -> O.Option Int -> ViewerParams -> G.Node .
+imageView p id optRev vp =
   cat = p.cat;
   if Log.isTombstoned cat id then
     problemCard "410 Gone" "Image {id} has been removed. Copies already held in browser or edge caches expire on their own."
@@ -703,23 +806,34 @@ imageView p id optRev =
       case selected of
         O.None -> problemCard "404 Not Found" "Revision not found for image {id}."
       | O.Some rev ->
-          displayVar = case rev.preview of O.Some pv -> pv | O.None -> rev.full;
           author = Log.handleForPubkey cat rev.pubkey;
           titleText = if strlen rev.title > 0 then rev.title else rev.id;
           directPath = "/f/{rev.id}.{rev.ext}";
           sharePath = case optRev of O.None -> "/i/{rev.id}" | O.Some r -> "/i/{rev.id}/v/{r}";
+          (optPrevId, optNextId) = adjacentImages cat entry.id;
+          compareOther = case vp.compare of
+              O.Some otherNum -> if otherNum == rev.rev then O.None else Log.getImageRev cat id otherNum
+            | O.None -> O.None;
+          stageBlock = case compareOther of
+              O.Some other -> compareStage entry rev other titleText
+            | O.None -> UI.vstack { UI.stack | gap = 3 } [
+                viewerToolbar rev sharePath vp,
+                panZoomStage rev titleText vp];
           UI.vstack { UI.stack | gap = 4, fill = UI.Broad } [
             UI.hstack { UI.stack | justify = UI.Between, align = UI.Center, wrap = True, gap = 2 } [
-              UI.link { UI.txt | size = UI.Tag, tone = UI.Accent } "/" "← Back to gallery",
+              UI.hstack { UI.stack | gap = 3, align = UI.Center } [
+                UI.link { UI.txt | size = UI.Tag, tone = UI.Accent } "/" "← Back to gallery",
+                case optPrevId of
+                    O.Some pid -> UI.element "a" [G.Att "href" "/i/{pid}", G.Att "data-nav-prev" ""] [UI.label { UI.txt | size = UI.Caption, tone = UI.Muted } "← Prev"]
+                  | O.None -> UI.none Unit,
+                case optNextId of
+                    O.Some nid -> UI.element "a" [G.Att "href" "/i/{nid}", G.Att "data-nav-next" ""] [UI.label { UI.txt | size = UI.Caption, tone = UI.Muted } "Next →"]
+                  | O.None -> UI.none Unit],
               UI.hstack { UI.stack | gap = 2, align = UI.Center } [
                 UI.badge UI.Muted "rev {rev.rev}",
                 UI.badge UI.Muted rev.visibility]],
             UI.card UI.panel [
-              UI.element "div" [G.utilities [
-                  G.Display G.Flex, G.JustifyContent G.JustifyCenter, G.AlignItems G.AlignCenter,
-                  G.Background (G.Rgb 14 16 20), G.Radius (G.Px 8), G.Padding (G.Px 12)]] [
-                Media.image { Media.still | src = "/o/{displayVar.hash}", alt = titleText, width = displayVar.width, height = displayVar.height, fit = G.Contain, lazy = False }
-                  [G.utilities [G.MaxHeight (G.Vh 78), G.MaxWidth (G.Pct 100), G.Width G.Auto, G.Height G.Auto]]],
+              stageBlock,
               UI.vstack { UI.stack | gap = 3 } [
                 UI.hstack { UI.stack | justify = UI.Between, align = UI.Center, wrap = True, gap = 2 } [
                   UI.label { UI.txt | size = UI.Title } titleText,
@@ -751,7 +865,12 @@ imageView p id optRev =
                 if L.length entry.revisions > 1 then
                   UI.hstack { UI.stack | gap = 2, wrap = True, align = UI.Center } (
                     UI.label { UI.txt | size = UI.Caption, tone = UI.Faint } "Revisions:" ::
-                    L.map (fn r -> UI.link { UI.txt | size = UI.Caption, tone = UI.Accent } "/i/{entry.id}/v/{r.rev}" "v{r.rev}") entry.revisions)
+                    L.map (fn r ->
+                      UI.hstack { UI.stack | gap = 1, align = UI.Center } [
+                        UI.link { UI.txt | size = UI.Caption, tone = if r.rev == rev.rev then UI.Ink else UI.Accent } "/i/{entry.id}/v/{r.rev}" "v{r.rev}",
+                        if r.rev != rev.rev then
+                          UI.link { UI.txt | size = UI.Caption, tone = UI.Muted } "/i/{entry.id}/v/{rev.rev}?compare={r.rev}" "(compare)"
+                        else UI.none Unit]) entry.revisions)
                 else UI.none Unit]]].
 
 tagLink : String -> G.Node .
@@ -799,7 +918,8 @@ pageScript u =
   keys = Keys.engine "image-cswine-cloud" @Msg KeyFound KeySigned KeyFailed;
   clip = Clip.engine @Msg Copied CopyFailed;
   up = Up.engine @Msg UploadReady UploadProgress UploadFailed;
-  strJoin "\n" [LJ.src Unit, Keys.script keys, Clip.script clip, Up.script up].
+  vw = Viewer.engine @Msg Copied CopyFailed;
+  strJoin "\n" [LJ.src Unit, Keys.script keys, Clip.script clip, Up.script up, Viewer.script vw].
 
 serve : String -> String -> Int -> List String -> (Int -> Unit) -> Result String String .
 serve root host port operators onReady =

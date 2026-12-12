@@ -1,0 +1,351 @@
+# viewer.fpr -- owned pan/zoom, backdrop, nearest-neighbour, pixel-readout,
+#               detail-link, keyboard-shortcut, and revision-compare capability.
+#
+# Modeled on std/signkey.fpr using std/javascript (zero raw JS).
+# Uses std/view's G.own so std/live preserves interactive pan/zoom state across
+# updates on the same image/revision while resetting cleanly on navigation.
+
+JS = use "std/javascript".
+G = use "std/view".
+O = use "std/option".
+
+Engine = Record {
+  copied : String,
+  failed : String
+}.
+
+engine : { enc : m -> Wire | r } -> (String -> m) -> (String -> m) -> Engine .
+engine codec copied failed = {
+  copied = G.openWire 1 "*" codec (copied ""),
+  failed = G.openWire 1 "*" codec (failed "")
+}.
+
+# Declarative attributes for the pan/zoom stage container.
+stageAttrs : String -> Int -> Int -> Int -> O.Option Int -> O.Option Int -> O.Option String -> List G.Attr .
+stageAttrs imgId rev natW natH optX optY optZoom = [
+  G.own "stage-{imgId}-v{rev}",
+  G.Att "data-viewer-stage" "",
+  G.Att "data-rev-path" "/i/{imgId}/v/{rev}",
+  G.Att "data-nat-w" (str natW),
+  G.Att "data-nat-h" (str natH),
+  G.Att "data-init-x" (case optX of O.Some x -> str x | O.None -> ""),
+  G.Att "data-init-y" (case optY of O.Some y -> str y | O.None -> ""),
+  G.Att "data-init-zoom" (case optZoom of O.Some z -> z | O.None -> "")].
+
+canvasAttr : G.Attr .
+canvasAttr = G.Att "data-viewer-canvas" "".
+
+readoutAttr : G.Attr .
+readoutAttr = G.Att "data-viewer-readout" "".
+
+actionAttr : String -> List G.Attr .
+actionAttr act = [G.Att "type" "button", G.Att "data-viewer-act" act].
+
+backdropAttr : String -> List G.Attr .
+backdropAttr mode = [G.Att "type" "button", G.Att "data-viewer-backdrop" mode].
+
+compareStageAttr : String -> Int -> Int -> List G.Attr .
+compareStageAttr imgId revA revB = [
+  G.own "compare-{imgId}-v{revA}-v{revB}",
+  G.Att "data-compare-stage" ""].
+
+compareTopAttr : G.Attr .
+compareTopAttr = G.Att "data-compare-top" "".
+
+compareSliderAttrs : List G.Attr .
+compareSliderAttrs = [
+  G.Att "type" "range",
+  G.Att "min" "0",
+  G.Att "max" "100",
+  G.Att "value" "50",
+  G.Att "aria-label" "Revision comparison divider",
+  G.Att "data-compare-slider" ""].
+
+# ---- JS AST generation -------------------------------------------------------
+
+script : Engine -> String .
+script e =
+  JS.program [JS.Strict, JS.Do (JS.Call (JS.Function Nil (configNode e :: engineNodes Unit)) Nil)].
+
+configNode : Engine -> JS.Statement .
+configNode e = JS.Const "VIEWER" (JS.Object [
+  ("copied", JS.Text e.copied),
+  ("failed", JS.Text e.failed)]).
+
+n x = JS.Name x.
+t x = JS.Text x.
+f o x = JS.Field o x.
+call g args = JS.Call g args.
+m o x args = JS.Call (JS.Field o x) args.
+fn1 a body = JS.Function [a] body.
+ret x = JS.Return x.
+aw x = JS.Await x.
+doM o x args = JS.Do (m o x args).
+bin op a b = JS.Binary op a b.
+
+jsTell u = JS.Define "tell" ["msg", "args"] [
+  doM (n "document") "dispatchEvent" [JS.New (n "CustomEvent") [t "live:send",
+    JS.Object [("detail", JS.Object [("msg", n "msg"), ("arg", m (n "JSON") "stringify" [n "args"])])]]]].
+
+jsStateOf u = JS.Define "stateOf" ["stage"] [
+  JS.If (JS.Unary JS.Not (f (n "stage") "_vstate")) [
+    JS.Const "nw" (bin JS.Or (call (n "Number") [m (n "stage") "getAttribute" [t "data-nat-w"]]) (JS.Number 1)),
+    JS.Const "nh" (bin JS.Or (call (n "Number") [m (n "stage") "getAttribute" [t "data-nat-h"]]) (JS.Number 1)),
+    JS.Assign (f (n "stage") "_vstate") (JS.Object [
+      ("scale", JS.Number 1),
+      ("tx", JS.Number 0),
+      ("ty", JS.Number 0),
+      ("fit", JS.Boolean True),
+      ("pix", JS.Boolean False),
+      ("nw", n "nw"),
+      ("nh", n "nh"),
+      ("px", JS.Number 0),
+      ("py", JS.Number 0),
+      ("drag", JS.Boolean False),
+      ("lx", JS.Number 0),
+      ("ly", JS.Number 0),
+      ("inited", JS.Boolean False)])] [],
+  ret (f (n "stage") "_vstate")].
+
+jsUpdateReadout u = JS.Define "updateReadout" ["stage", "st"] [
+  JS.Const "el" (m (n "document") "querySelector" [t "[data-viewer-readout]"]),
+  JS.If (JS.Unary JS.Not (n "el")) [JS.ReturnVoid] [],
+  JS.Const "pct" (m (n "Math") "round" [bin JS.Multiply (f (n "st") "scale") (JS.Number 100)]),
+  JS.Const "mode" (JS.Choose (f (n "st") "pix") (t " · nearest") (t "")),
+  JS.Assign (f (n "el") "textContent") (
+    bin JS.Add (call (n "String") [f (n "st") "nw"]) (
+    bin JS.Add (t "×") (
+    bin JS.Add (call (n "String") [f (n "st") "nh"]) (
+    bin JS.Add (t " · ") (
+    bin JS.Add (call (n "String") [n "pct"]) (
+    bin JS.Add (t "% · cursor (") (
+    bin JS.Add (call (n "String") [f (n "st") "px"]) (
+    bin JS.Add (t ", ") (
+    bin JS.Add (call (n "String") [f (n "st") "py"]) (
+    bin JS.Add (t ")") (n "mode")))))))))))].
+
+jsApply u = JS.Define "apply" ["stage"] [
+  JS.Const "st" (call (n "stateOf") [n "stage"]),
+  JS.Const "cv" (m (n "stage") "querySelector" [t "[data-viewer-canvas]"]),
+  JS.If (JS.Unary JS.Not (n "cv")) [JS.ReturnVoid] [],
+  JS.Const "img" (m (n "cv") "querySelector" [t "img"]),
+  JS.Assign (f (f (n "cv") "style") "transformOrigin") (t "0 0"),
+  JS.If (f (n "st") "fit") [
+    JS.Const "r" (m (n "stage") "getBoundingClientRect" []),
+    JS.Const "sw" (m (n "Math") "max" [JS.Number 1, bin JS.Subtract (f (n "r") "width") (JS.Number 24)]),
+    JS.Const "sh" (m (n "Math") "max" [JS.Number 1, bin JS.Subtract (f (n "r") "height") (JS.Number 24)]),
+    JS.Const "s" (m (n "Math") "min" [JS.Number 1, bin JS.Divide (n "sw") (f (n "st") "nw"), bin JS.Divide (n "sh") (f (n "st") "nh")]),
+    JS.Assign (f (n "st") "scale") (n "s"),
+    JS.Assign (f (n "st") "tx") (bin JS.Divide (bin JS.Subtract (f (n "r") "width") (bin JS.Multiply (f (n "st") "nw") (n "s"))) (JS.Number 2)),
+    JS.Assign (f (n "st") "ty") (bin JS.Divide (bin JS.Subtract (f (n "r") "height") (bin JS.Multiply (f (n "st") "nh") (n "s"))) (JS.Number 2))] [],
+  JS.Assign (f (f (n "cv") "style") "transform") (
+    bin JS.Add (t "translate(") (
+    bin JS.Add (call (n "String") [f (n "st") "tx"]) (
+    bin JS.Add (t "px, ") (
+    bin JS.Add (call (n "String") [f (n "st") "ty"]) (
+    bin JS.Add (t "px) scale(") (
+    bin JS.Add (call (n "String") [f (n "st") "scale"]) (t ")"))))))),
+  JS.If (n "img") [
+    JS.Assign (f (f (n "img") "style") "width") (bin JS.Add (call (n "String") [f (n "st") "nw"]) (t "px")),
+    JS.Assign (f (f (n "img") "style") "height") (bin JS.Add (call (n "String") [f (n "st") "nh"]) (t "px")),
+    JS.Assign (f (f (n "img") "style") "maxWidth") (t "none"),
+    JS.Assign (f (f (n "img") "style") "maxHeight") (t "none"),
+    JS.Assign (f (f (n "img") "style") "imageRendering") (JS.Choose (f (n "st") "pix") (t "pixelated") (t "auto"))] [],
+  JS.Do (call (n "updateReadout") [n "stage", n "st"])].
+
+jsInitStage u = JS.Define "initStage" ["stage"] [
+  JS.Const "st" (call (n "stateOf") [n "stage"]),
+  JS.If (f (n "st") "inited") [JS.ReturnVoid] [],
+  JS.Assign (f (n "st") "inited") (JS.Boolean True),
+  JS.Const "iz" (m (n "stage") "getAttribute" [t "data-init-zoom"]),
+  JS.Const "ix" (m (n "stage") "getAttribute" [t "data-init-x"]),
+  JS.Const "iy" (m (n "stage") "getAttribute" [t "data-init-y"]),
+  JS.If (bin JS.And (n "iz") (bin JS.Greater (call (n "Number") [n "iz"]) (JS.Number 0))) [
+    JS.Const "r" (m (n "stage") "getBoundingClientRect" []),
+    JS.Const "z" (m (n "Math") "min" [JS.Number 32, m (n "Math") "max" [JS.Real "0.1", call (n "Number") [n "iz"]]]),
+    JS.Const "cx" (JS.Choose (n "ix") (call (n "Number") [n "ix"]) (bin JS.Divide (f (n "st") "nw") (JS.Number 2))),
+    JS.Const "cy" (JS.Choose (n "iy") (call (n "Number") [n "iy"]) (bin JS.Divide (f (n "st") "nh") (JS.Number 2))),
+    JS.Assign (f (n "st") "fit") (JS.Boolean False),
+    JS.Assign (f (n "st") "scale") (n "z"),
+    JS.Assign (f (n "st") "tx") (bin JS.Subtract (bin JS.Divide (f (n "r") "width") (JS.Number 2)) (bin JS.Multiply (n "cx") (n "z"))),
+    JS.Assign (f (n "st") "ty") (bin JS.Subtract (bin JS.Divide (f (n "r") "height") (JS.Number 2)) (bin JS.Multiply (n "cy") (n "z")))] [],
+  JS.Do (call (n "apply") [n "stage"])].
+
+jsZoomAt u = JS.Define "zoomAt" ["stage", "factor", "mx", "my"] [
+  JS.Const "st" (call (n "stateOf") [n "stage"]),
+  JS.Const "oldS" (f (n "st") "scale"),
+  JS.Const "newS" (m (n "Math") "min" [JS.Number 32, m (n "Math") "max" [JS.Real "0.1", bin JS.Multiply (n "oldS") (n "factor")]]),
+  JS.Const "ix" (bin JS.Divide (bin JS.Subtract (n "mx") (f (n "st") "tx")) (n "oldS")),
+  JS.Const "iy" (bin JS.Divide (bin JS.Subtract (n "my") (f (n "st") "ty")) (n "oldS")),
+  JS.Assign (f (n "st") "fit") (JS.Boolean False),
+  JS.Assign (f (n "st") "scale") (n "newS"),
+  JS.Assign (f (n "st") "tx") (bin JS.Subtract (n "mx") (bin JS.Multiply (n "ix") (n "newS"))),
+  JS.Assign (f (n "st") "ty") (bin JS.Subtract (n "my") (bin JS.Multiply (n "iy") (n "newS"))),
+  JS.Do (call (n "apply") [n "stage"])].
+
+jsSetActual u = JS.Define "setActual" ["stage"] [
+  JS.Const "st" (call (n "stateOf") [n "stage"]),
+  JS.Const "r" (m (n "stage") "getBoundingClientRect" []),
+  JS.Assign (f (n "st") "fit") (JS.Boolean False),
+  JS.Assign (f (n "st") "scale") (JS.Number 1),
+  JS.Assign (f (n "st") "tx") (bin JS.Divide (bin JS.Subtract (f (n "r") "width") (f (n "st") "nw")) (JS.Number 2)),
+  JS.Assign (f (n "st") "ty") (bin JS.Divide (bin JS.Subtract (f (n "r") "height") (f (n "st") "nh")) (JS.Number 2)),
+  JS.Do (call (n "apply") [n "stage"])].
+
+jsSetBackdrop u = JS.Define "setBackdrop" ["stage", "mode"] [
+  JS.If (bin JS.Equal (n "mode") (t "light")) [
+    JS.Assign (f (f (n "stage") "style") "backgroundColor") (t "#f3f5f8"),
+    JS.Assign (f (f (n "stage") "style") "backgroundImage") (t "none")]
+  [JS.If (bin JS.Equal (n "mode") (t "checker")) [
+    JS.Assign (f (f (n "stage") "style") "backgroundColor") (t "#d0d4dc"),
+    JS.Assign (f (f (n "stage") "style") "backgroundImage") (t "conic-gradient(#9aa1ad 90deg, #e5e8ee 90deg 180deg, #9aa1ad 180deg 270deg, #e5e8ee 270deg)"),
+    JS.Assign (f (f (n "stage") "style") "backgroundSize") (t "16px 16px")]
+  [JS.Assign (f (f (n "stage") "style") "backgroundColor") (t "#0e1014"),
+    JS.Assign (f (f (n "stage") "style") "backgroundImage") (t "none")]]].
+
+jsCopyDetail u = JS.AsyncDefine "copyDetail" ["stage"] [
+  JS.Const "st" (call (n "stateOf") [n "stage"]),
+  JS.Const "r" (m (n "stage") "getBoundingClientRect" []),
+  JS.Const "cx" (m (n "Math") "round" [bin JS.Divide (bin JS.Subtract (bin JS.Divide (f (n "r") "width") (JS.Number 2)) (f (n "st") "tx")) (f (n "st") "scale")]),
+  JS.Const "cy" (m (n "Math") "round" [bin JS.Divide (bin JS.Subtract (bin JS.Divide (f (n "r") "height") (JS.Number 2)) (f (n "st") "ty")) (f (n "st") "scale")]),
+  JS.Const "z" (m (f (n "st") "scale") "toFixed" [JS.Number 2]),
+  JS.Const "base" (bin JS.Or (m (n "stage") "getAttribute" [t "data-rev-path"]) (f (n "location") "pathname")),
+  JS.Const "url" (bin JS.Add (f (n "location") "origin") (bin JS.Add (n "base") (bin JS.Add (t "?x=") (bin JS.Add (call (n "String") [n "cx"]) (bin JS.Add (t "&y=") (bin JS.Add (call (n "String") [n "cy"]) (bin JS.Add (t "&zoom=") (n "z")))))))),
+  JS.Try [
+    JS.Do (aw (m (f (n "navigator") "clipboard") "writeText" [n "url"])),
+    JS.Do (call (n "tell") [f (n "VIEWER") "copied", JS.Array [t "Detail link"]])]
+    "e" [
+    JS.Do (call (n "tell") [f (n "VIEWER") "failed", JS.Array [call (n "String") [bin JS.Or (JS.OptionalField (n "e") "message") (n "e")]]])] []].
+
+jsRunAct u = JS.Define "runAct" ["stage", "act"] [
+  JS.Const "st" (call (n "stateOf") [n "stage"]),
+  JS.Const "r" (m (n "stage") "getBoundingClientRect" []),
+  JS.If (bin JS.Equal (n "act") (t "fit")) [
+    JS.Assign (f (n "st") "fit") (JS.Boolean True),
+    JS.Do (call (n "apply") [n "stage"])]
+  [JS.If (bin JS.Equal (n "act") (t "actual")) [
+    JS.Do (call (n "setActual") [n "stage"])]
+  [JS.If (bin JS.Equal (n "act") (t "zoom-in")) [
+    JS.Do (call (n "zoomAt") [n "stage", JS.Real "1.25", bin JS.Divide (f (n "r") "width") (JS.Number 2), bin JS.Divide (f (n "r") "height") (JS.Number 2)])]
+  [JS.If (bin JS.Equal (n "act") (t "zoom-out")) [
+    JS.Do (call (n "zoomAt") [n "stage", JS.Real "0.8", bin JS.Divide (f (n "r") "width") (JS.Number 2), bin JS.Divide (f (n "r") "height") (JS.Number 2)])]
+  [JS.If (bin JS.Equal (n "act") (t "pixelated")) [
+    JS.Assign (f (n "st") "pix") (JS.Unary JS.Not (f (n "st") "pix")),
+    JS.Do (call (n "apply") [n "stage"])]
+  [JS.If (bin JS.Equal (n "act") (t "copy-detail")) [
+    JS.Do (call (n "copyDetail") [n "stage"])] []]]]]]].
+
+jsBoot u = JS.Define "bootStages" [] [
+  JS.ForOf "stage" (m (n "document") "querySelectorAll" [t "[data-viewer-stage]"]) [
+    JS.Do (call (n "initStage") [n "stage"])]].
+
+jsListeners u = [
+  # Click actions & backdrop buttons
+  doM (n "document") "addEventListener" [t "click", fn1 "e" [
+    JS.Const "tgt" (f (n "e") "target"),
+    JS.If (bin JS.Or (JS.Unary JS.Not (n "tgt")) (JS.Unary JS.Not (JS.OptionalField (n "tgt") "closest"))) [JS.ReturnVoid] [],
+    JS.Const "actEl" (m (n "tgt") "closest" [t "[data-viewer-act]"]),
+    JS.If (n "actEl") [
+      JS.Const "stage" (m (n "document") "querySelector" [t "[data-viewer-stage]"]),
+      JS.If (n "stage") [
+        JS.Do (call (n "initStage") [n "stage"]),
+        JS.Do (call (n "runAct") [n "stage", m (n "actEl") "getAttribute" [t "data-viewer-act"]])] [],
+      JS.ReturnVoid] [],
+    JS.Const "bgEl" (m (n "tgt") "closest" [t "[data-viewer-backdrop]"]),
+    JS.If (n "bgEl") [
+      JS.Const "stage" (m (n "document") "querySelector" [t "[data-viewer-stage]"]),
+      JS.If (n "stage") [JS.Do (call (n "setBackdrop") [n "stage", m (n "bgEl") "getAttribute" [t "data-viewer-backdrop"]])] []] []]],
+
+  # Wheel pointer-centred zoom
+  doM (n "document") "addEventListener" [t "wheel", fn1 "e" [
+    JS.Const "tgt" (f (n "e") "target"),
+    JS.If (bin JS.Or (JS.Unary JS.Not (n "tgt")) (JS.Unary JS.Not (JS.OptionalField (n "tgt") "closest"))) [JS.ReturnVoid] [],
+    JS.Const "stage" (m (n "tgt") "closest" [t "[data-viewer-stage]"]),
+    JS.If (JS.Unary JS.Not (n "stage")) [JS.ReturnVoid] [],
+    doM (n "e") "preventDefault" [],
+    JS.Do (call (n "initStage") [n "stage"]),
+    JS.Const "r" (m (n "stage") "getBoundingClientRect" []),
+    JS.Const "factor" (JS.Choose (bin JS.Less (f (n "e") "deltaY") (JS.Number 0)) (JS.Real "1.18") (JS.Real "0.85")),
+    JS.Do (call (n "zoomAt") [n "stage", n "factor", bin JS.Subtract (f (n "e") "clientX") (f (n "r") "left"), bin JS.Subtract (f (n "e") "clientY") (f (n "r") "top")])],
+    JS.Object [("passive", JS.Boolean False)]],
+
+  # Pointer drag pan & live coordinate readout
+  doM (n "document") "addEventListener" [t "pointerdown", fn1 "e" [
+    JS.Const "tgt" (f (n "e") "target"),
+    JS.If (bin JS.Or (JS.Unary JS.Not (n "tgt")) (JS.Unary JS.Not (JS.OptionalField (n "tgt") "closest"))) [JS.ReturnVoid] [],
+    JS.Const "stage" (m (n "tgt") "closest" [t "[data-viewer-stage]"]),
+    JS.If (JS.Unary JS.Not (n "stage")) [JS.ReturnVoid] [],
+    JS.Do (call (n "initStage") [n "stage"]),
+    JS.Const "st" (call (n "stateOf") [n "stage"]),
+    JS.Assign (f (n "st") "drag") (JS.Boolean True),
+    JS.Assign (f (n "st") "lx") (f (n "e") "clientX"),
+    JS.Assign (f (n "st") "ly") (f (n "e") "clientY")]],
+
+  doM (n "document") "addEventListener" [t "pointermove", fn1 "e" [
+    JS.Const "stage" (m (n "document") "querySelector" [t "[data-viewer-stage]"]),
+    JS.If (JS.Unary JS.Not (n "stage")) [JS.ReturnVoid] [],
+    JS.Const "st" (call (n "stateOf") [n "stage"]),
+    JS.Const "r" (m (n "stage") "getBoundingClientRect" []),
+    JS.If (f (n "st") "drag") [
+      JS.Assign (f (n "st") "fit") (JS.Boolean False),
+      JS.Assign (f (n "st") "tx") (bin JS.Add (f (n "st") "tx") (bin JS.Subtract (f (n "e") "clientX") (f (n "st") "lx"))),
+      JS.Assign (f (n "st") "ty") (bin JS.Add (f (n "st") "ty") (bin JS.Subtract (f (n "e") "clientY") (f (n "st") "ly"))),
+      JS.Assign (f (n "st") "lx") (f (n "e") "clientX"),
+      JS.Assign (f (n "st") "ly") (f (n "e") "clientY"),
+      JS.Do (call (n "apply") [n "stage"])] [],
+    JS.Const "mx" (bin JS.Subtract (f (n "e") "clientX") (f (n "r") "left")),
+    JS.Const "my" (bin JS.Subtract (f (n "e") "clientY") (f (n "r") "top")),
+    JS.If (bin JS.And (bin JS.GreaterEqual (n "mx") (JS.Number 0)) (bin JS.And (bin JS.LessEqual (n "mx") (f (n "r") "width"))
+           (bin JS.And (bin JS.GreaterEqual (n "my") (JS.Number 0)) (bin JS.LessEqual (n "my") (f (n "r") "height"))))) [
+      JS.Assign (f (n "st") "px") (m (n "Math") "max" [JS.Number 0, m (n "Math") "min" [f (n "st") "nw", m (n "Math") "round" [bin JS.Divide (bin JS.Subtract (n "mx") (f (n "st") "tx")) (f (n "st") "scale")]]]),
+      JS.Assign (f (n "st") "py") (m (n "Math") "max" [JS.Number 0, m (n "Math") "min" [f (n "st") "nh", m (n "Math") "round" [bin JS.Divide (bin JS.Subtract (n "my") (f (n "st") "ty")) (f (n "st") "scale")]]]),
+      JS.Do (call (n "updateReadout") [n "stage", n "st"])] []]],
+
+  doM (n "document") "addEventListener" [t "pointerup", fn1 "_e" [
+    JS.Const "stage" (m (n "document") "querySelector" [t "[data-viewer-stage]"]),
+    JS.If (n "stage") [JS.Assign (f (call (n "stateOf") [n "stage"]) "drag") (JS.Boolean False)] []]],
+
+  # Revision comparison slider
+  doM (n "document") "addEventListener" [t "input", fn1 "e" [
+    JS.Const "el" (f (n "e") "target"),
+    JS.If (bin JS.Or (JS.Unary JS.Not (n "el")) (JS.Unary JS.Not (JS.OptionalField (n "el") "matches"))) [JS.ReturnVoid] [],
+    JS.If (JS.Unary JS.Not (m (n "el") "matches" [t "[data-compare-slider]"])) [JS.ReturnVoid] [],
+    JS.Const "top" (m (n "document") "querySelector" [t "[data-compare-top]"]),
+    JS.If (n "top") [
+      JS.Const "rightPct" (bin JS.Subtract (JS.Number 100) (call (n "Number") [f (n "el") "value"])),
+      JS.Assign (f (f (n "top") "style") "clipPath") (bin JS.Add (t "inset(0 ") (bin JS.Add (call (n "String") [n "rightPct"]) (t "% 0 0)")))] []]],
+
+  # Keyboard shortcuts: 0 (fit), 1 (1:1), +/- (zoom), / (focus search), ArrowLeft/ArrowRight
+  doM (n "document") "addEventListener" [t "keydown", fn1 "e" [
+    JS.Const "tgt" (f (n "e") "target"),
+    JS.Const "tag" (JS.Choose (bin JS.And (n "tgt") (f (n "tgt") "tagName")) (m (f (n "tgt") "tagName") "toLowerCase" []) (t "")),
+    JS.If (bin JS.Or (bin JS.Equal (n "tag") (t "input")) (bin JS.Equal (n "tag") (t "textarea"))) [JS.ReturnVoid] [],
+    JS.Const "k" (f (n "e") "key"),
+    JS.If (bin JS.Equal (n "k") (t "/")) [
+      JS.Const "inp" (m (n "document") "querySelector" [t "input[type=\"search\"]"]),
+      JS.If (n "inp") [doM (n "e") "preventDefault" [], doM (n "inp") "focus" []] [],
+      JS.ReturnVoid] [],
+    JS.Const "stage" (m (n "document") "querySelector" [t "[data-viewer-stage]"]),
+    JS.If (n "stage") [
+      JS.Do (call (n "initStage") [n "stage"]),
+      JS.If (bin JS.Equal (n "k") (t "0")) [JS.Do (call (n "runAct") [n "stage", t "fit"])]
+      [JS.If (bin JS.Equal (n "k") (t "1")) [JS.Do (call (n "runAct") [n "stage", t "actual"])]
+      [JS.If (bin JS.Or (bin JS.Equal (n "k") (t "+")) (bin JS.Equal (n "k") (t "="))) [JS.Do (call (n "runAct") [n "stage", t "zoom-in"])]
+      [JS.If (bin JS.Equal (n "k") (t "-")) [JS.Do (call (n "runAct") [n "stage", t "zoom-out"])] []]]]] [],
+    JS.If (bin JS.Equal (n "k") (t "ArrowLeft")) [
+      JS.Const "prev" (m (n "document") "querySelector" [t "[data-nav-prev]"]),
+      JS.If (n "prev") [doM (n "prev") "click" []] []]
+    [JS.If (bin JS.Equal (n "k") (t "ArrowRight")) [
+      JS.Const "next" (m (n "document") "querySelector" [t "[data-nav-next]"]),
+      JS.If (n "next") [doM (n "next") "click" []] []] []]]],
+
+  # Re-init stages after live updates / navigation
+  doM (n "document") "addEventListener" [t "live:connected", fn1 "_e" [JS.Do (call (n "bootStages") [])]],
+  doM (n "window") "addEventListener" [t "resize", fn1 "_e" [
+    JS.ForOf "stage" (m (n "document") "querySelectorAll" [t "[data-viewer-stage]"]) [
+      JS.If (f (call (n "stateOf") [n "stage"]) "fit") [JS.Do (call (n "apply") [n "stage"])] []]]],
+  JS.Do (call (n "setInterval") [JS.Function Nil [JS.Do (call (n "bootStages") [])], JS.Number 300])].
+
+engineNodes u = JS.Const "_v" (JS.Number 1) :: jsTell u :: jsStateOf u :: jsUpdateReadout u :: jsApply u ::
+  jsInitStage u :: jsZoomAt u :: jsSetActual u :: jsSetBackdrop u :: jsCopyDetail u :: jsRunAct u ::
+  jsBoot u :: jsListeners u.

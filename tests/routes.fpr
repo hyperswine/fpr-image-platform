@@ -46,12 +46,19 @@ main =
   h = D.sha256 "sample-image-bytes";
   v = { hash = h, width = 640, height = 480, bytes = 2048, mime = "image/png" };
 
+  h2 = D.sha256 "sample-image-bytes-v2";
+  v2 = { hash = h2, width = 640, height = 480, bytes = 2200, mime = "image/png" };
   regRec = mustOk "reg" (Log.signRecord seedHex (Log.RecRegister { handle = "jason", pubkey = pubHex, bio = "", ts = 10 }));
   pubRec = mustOk "pub" (Log.signRecord seedHex (Log.RecPublish {
     id = "sunset1", rev = 1, prev = "", pubkey = pubHex, title = "Harbour Sunset",
     description = "Golden hour", tags = ["sky", "sydney"], visibility = "public",
     mime = "image/png", ext = "png", width = 640, height = 480, hasAlpha = True,
     thumb = v, preview = O.None, full = v, ts = 20 }));
+  pubRec2 = mustOk "pub2" (Log.signRecord seedHex (Log.RecRevise {
+    id = "sunset1", rev = 2, prev = h, pubkey = pubHex, title = "Harbour Sunset v2",
+    description = "Golden hour tuned", tags = ["sky", "sydney"], visibility = "public",
+    mime = "image/png", ext = "png", width = 640, height = 480, hasAlpha = True,
+    thumb = v2, preview = O.None, full = v2, ts = 25 }));
   albRec = mustOk "alb" (Log.signRecord seedHex (Log.RecPublishAlbum {
     id = "trip1", pubkey = pubHex, title = "Weekend Walk", description = "",
     tags = ["sydney"], visibility = "public", cover = "sunset1", items = ["sunset1"], ts = 30 }));
@@ -60,13 +67,16 @@ main =
 
   cat1 = mustOk "a1" (Log.applyRecord [pubHex] Log.emptyCatalogue regRec);
   cat2 = mustOk "a2" (Log.applyRecord [pubHex] cat1 pubRec);
-  cat3 = mustOk "a3" (Log.applyRecord [pubHex] cat2 albRec);
+  cat2b = mustOk "a2b" (Log.applyRecord [pubHex] cat2 pubRec2);
+  cat3 = mustOk "a3" (Log.applyRecord [pubHex] cat2b albRec);
   catGone = mustOk "a4" (Log.applyRecord [pubHex] cat3 tombRec);
 
   pGallery = mkProj (App.parseRoute "/?sort=oldest&page=2&per_page=12") cat3 [pubHex] pubHex;
   pSearch = mkProj (App.parseRoute "/search?q=tag%3Asky&sort=largest&page=1&per_page=24") cat3 [pubHex] pubHex;
   pImage = mkProj (App.parseRoute "/i/sunset1") cat3 [pubHex] pubHex;
   pImageRev = mkProj (App.parseRoute "/i/sunset1/v/1") cat3 [pubHex] pubHex;
+  pImageDetail = mkProj (App.parseRoute "/i/sunset1/v/2?x=120&y=80&zoom=2.5") cat3 [pubHex] pubHex;
+  pImageCompare = mkProj (App.parseRoute "/i/sunset1/v/2?compare=1") cat3 [pubHex] pubHex;
   pImageBadRev = mkProj (App.parseRoute "/i/sunset1/v/9") cat3 [pubHex] pubHex;
   pImageGone = mkProj (App.parseRoute "/i/sunset1") catGone [pubHex] pubHex;
   pMissing = mkProj (App.parseRoute "/i/nope") cat3 [pubHex] pubHex;
@@ -78,6 +88,8 @@ main =
   galleryHtml = renderedHtml (App.viewTree (mkProj (App.parseRoute "/") cat3 [pubHex] pubHex));
   searchHtml = renderedHtml (App.viewTree pSearch);
   viewerHtml = renderedHtml (App.viewTree pImage);
+  detailHtml = renderedHtml (App.viewTree pImageDetail);
+  compareHtml = renderedHtml (App.viewTree pImageCompare);
   albumHtml = renderedHtml (App.viewTree pAlbum);
 
   scriptJs = App.pageScript Unit;
@@ -128,8 +140,10 @@ main =
   Test.run [
     Test.equal "parseRoute parses sort/page/per_page" (App.GalleryRoute "oldest" 2 12 "1") pGallery.route,
     Test.equal "parseRoute parses /search?q=..." (App.SearchRoute "tag:sky" "largest" 1 24 "1") pSearch.route,
-    Test.equal "parseRoute parses /i/<id>" (App.ImageRoute "sunset1" O.None) pImage.route,
-    Test.equal "parseRoute parses /i/<id>/v/<rev>" (App.ImageRoute "sunset1" (O.Some 1)) pImageRev.route,
+    Test.equal "parseRoute parses /i/<id>" (App.ImageRoute "sunset1" O.None App.emptyViewerParams) pImage.route,
+    Test.equal "parseRoute parses /i/<id>/v/<rev>" (App.ImageRoute "sunset1" (O.Some 1) App.emptyViewerParams) pImageRev.route,
+    Test.equal "parseRoute parses detail link ?x=&y=&zoom=" (App.ImageRoute "sunset1" (O.Some 2) { x = O.Some 120, y = O.Some 80, zoom = O.Some "2.5", compare = O.None }) pImageDetail.route,
+    Test.equal "parseRoute parses revision compare ?compare=1" (App.ImageRoute "sunset1" (O.Some 2) { x = O.None, y = O.None, zoom = O.None, compare = O.Some 1 }) pImageCompare.route,
     Test.equal "parseRoute parses /a/<album>" (App.AlbumRoute "trip1") pAlbum.route,
     Test.equal "parseRoute parses /tag/<tag>" (App.TagRoute "sydney" "latest" 1 24 "1") pTag.route,
     Test.equal "parseRoute parses /@<handle>" (App.HandleRoute "jason" "latest" 1 24 "1") pHandle.route,
@@ -146,9 +160,11 @@ main =
     Test.that "image title includes image name" (S.contains "Harbour Sunset" (App.pageTitle pImage)),
     Test.that "gallery HTML renders album card, sort bar, and upload dropzone" (S.contains "Weekend Walk" galleryHtml and S.contains "data-upload-zone" galleryHtml and S.contains "Largest" galleryHtml),
     Test.that "search HTML renders matching image" (S.contains "Harbour Sunset" searchHtml),
-    Test.that "viewer HTML renders Media.image, copy-link attributes, and tombstone button" (S.contains "/o/{h}" viewerHtml and S.contains "/f/sunset1.png" viewerHtml and S.contains "data-copy-path" viewerHtml and S.contains "Delete (Tombstone)" viewerHtml),
+    Test.that "viewer HTML renders pan/zoom stage, backdrops, copy-link, compare link, and tombstone" (S.contains "/o/{h2}" viewerHtml and S.contains "data-viewer-stage" viewerHtml and S.contains "data-viewer-backdrop" viewerHtml and S.contains "data-copy-path" viewerHtml and S.contains "?compare=1" viewerHtml and S.contains "Delete (Tombstone)" viewerHtml),
+    Test.that "detail link HTML carries init coordinates and Reset view" (S.contains "data-init-x=\"120\"" detailHtml and S.contains "data-init-y=\"80\"" detailHtml and S.contains "data-init-zoom=\"2.5\"" detailHtml and S.contains "Reset view" detailHtml),
+    Test.that "compare HTML renders revision compare stage and slider" (S.contains "data-compare-stage" compareHtml and S.contains "data-compare-slider" compareHtml and S.contains "Comparing v2 (top) vs v1 (base)" compareHtml),
     Test.that "album HTML renders member link, copy-album button, and delete button" (S.contains "/i/sunset1" albumHtml and S.contains "Copy album link" albumHtml and S.contains "Delete album" albumHtml),
-    Test.that "pageScript bundles livejs, std/signkey, clipboard, and uploader engines" (S.contains "SIGNKEY" scriptJs and S.contains "CLIP" scriptJs and S.contains "UPLOADER" scriptJs),
+    Test.that "pageScript bundles livejs, std/signkey, clipboard, uploader, and viewer engines" (S.contains "SIGNKEY" scriptJs and S.contains "CLIP" scriptJs and S.contains "UPLOADER" scriptJs and S.contains "VIEWER" scriptJs),
     Test.that "KeyFound emits set_pubkey order to uploader" (case cmdsKey of Live.Emit _ "uploader" _ :: _ -> True | _ -> False),
     Test.that "browser UploadReady -> KeySigned publishes image and navigates to /i/<id>" publishedOk,
     Test.that "browser RequestTombstone -> KeySigned tombstones image and returns 410" tombstonedOk,

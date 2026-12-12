@@ -9,6 +9,8 @@ profile extbase.
 #   ip grant         [--root=data] --key=FILE --pubkey=HEX --role=trusted|probation|revoked [--note=TEXT]
 #   ip publish       [--root=data] --key=FILE [--id=ID] [--title=TITLE] [--desc=TEXT]
 #                    [--tags=a,b] [--visibility=public|unlisted] [--thumb=FILE] [--preview=FILE] FILE
+#   ip revise        [--root=data] --key=FILE [--title=TITLE] [--desc=TEXT]
+#                    [--tags=a,b] [--visibility=public|unlisted] [--thumb=FILE] [--preview=FILE] ID FILE
 #   ip publish-album [--root=data] --key=FILE [--id=ID] [--title=TITLE] [--desc=TEXT]
 #                    [--tags=a,b] [--visibility=public|unlisted] [--cover=ID] IMAGE_ID...
 #   ip search        [--root=data] [--sort=latest|oldest|largest|random] [--seed=SEED] QUERY...
@@ -40,6 +42,8 @@ usage = strJoin "\n" [
   "       ip grant         [--root=data] --key=FILE --pubkey=HEX --role=trusted|probation|revoked [--note=TEXT]",
   "       ip publish       [--root=data] --key=FILE [--id=ID] [--title=TITLE] [--desc=TEXT]",
   "                        [--tags=a,b] [--visibility=public|unlisted] [--thumb=FILE] [--preview=FILE] FILE",
+  "       ip revise        [--root=data] --key=FILE [--title=TITLE] [--desc=TEXT]",
+  "                        [--tags=a,b] [--visibility=public|unlisted] [--thumb=FILE] [--preview=FILE] ID FILE",
   "       ip publish-album [--root=data] --key=FILE [--id=ID] [--title=TITLE] [--desc=TEXT]",
   "                        [--tags=a,b] [--visibility=public|unlisted] [--cover=ID] IMAGE_ID...",
   "       ip search        [--root=data] [--sort=latest|oldest|largest|random] [--seed=SEED] QUERY...",
@@ -61,6 +65,7 @@ dispatch command opts operands =
     else if command == "register" then ["root", "key", "handle", "bio"]
     else if command == "grant" then ["root", "key", "pubkey", "role", "note"]
     else if command == "publish" then ["root", "key", "id", "title", "desc", "tags", "visibility", "thumb", "preview"]
+    else if command == "revise" then ["root", "key", "title", "desc", "tags", "visibility", "thumb", "preview"]
     else if command == "publish-album" then ["root", "key", "id", "title", "desc", "tags", "visibility", "cover"]
     else if command == "search" then ["root", "sort", "seed"]
     else if command == "tombstone" then ["root", "key", "kind", "reason"]
@@ -76,6 +81,7 @@ dispatch command opts operands =
       else if command == "register" then registerCommand opts operands
       else if command == "grant" then grantCommand opts operands
       else if command == "publish" then publishCommand opts operands
+      else if command == "revise" then reviseCommand opts operands
       else if command == "publish-album" then publishAlbumCommand opts operands
       else if command == "search" then searchCommand opts operands
       else if command == "tombstone" then tombstoneCommand opts operands
@@ -339,6 +345,70 @@ publishCommand opts operands =
                   | Ok sr -> (case Log.appendRecord Nil root sr of
                       Err why -> PR.fail 1 "ip publish: {why}"
                     | Ok _ -> print "published {id} ({fullInfo.width}x{fullInfo.height} {fullInfo.mime}) /i/{id} /f/{id}.{fullInfo.ext}"))).
+
+# ---- ip revise ---------------------------------------------------------------
+
+reviseCommand : List (String, String) -> List String -> Unit .
+reviseCommand opts operands =
+  if not (hasOpt "key" opts) then PR.fail 2 "ip revise requires --key=FILE\n{usage}"
+  else case operands of
+    Nil -> PR.fail 2 "ip revise: expected ID and FILE\n{usage}"
+  | id :: rest -> (case rest of
+      Nil -> PR.fail 2 "ip revise: expected ID and FILE\n{usage}"
+    | filePath :: extra -> if extra != Nil then PR.fail 2 "ip revise: expected ID and FILE\n{usage}" else
+      root = optVal "root" "data" opts;
+      case (Store.open root, readSeedHex (optVal "key" "" opts), Log.loadCatalogue Nil root) of
+        (Err why, _, _) -> PR.fail 1 "ip revise: {why}"
+      | (_, Err why, _) -> PR.fail 1 "ip revise: {why}"
+      | (_, _, Err why) -> PR.fail 1 "ip revise: {why}"
+      | (Ok st, Ok seedHex, Ok cat) ->
+          if Log.isTombstoned cat id then PR.fail 1 "ip revise: {id} is tombstoned"
+          else (case Log.getImage cat id of
+            O.None -> PR.fail 1 "ip revise: image {id} not found"
+          | O.Some entry -> (case Crypto.publicKeyHex seedHex of
+              Err why -> PR.fail 1 "ip revise: {why}"
+            | Ok pubHex -> (case ingestImage st filePath of
+                Err why -> PR.fail 1 "ip revise: {why}"
+              | Ok (fullInfo, fullVar) ->
+                  thumbRes = if hasOpt "thumb" opts then ingestImage st (optVal "thumb" "" opts)
+                    else if fullInfo.width <= 480 and fullInfo.height <= 480 then Ok (fullInfo, fullVar)
+                    else (case maybeResizeWithSips (P.join root "tmp") filePath 480 of
+                        Ok (O.Some tmpThumb) ->
+                          r = ingestImage st tmpThumb;
+                          _ = F.remove tmpThumb;
+                          (case r of Ok ok -> Ok ok | Err _ -> Ok (fullInfo, fullVar))
+                      | _ -> Ok (fullInfo, fullVar));
+                  previewRes = if hasOpt "preview" opts then (case ingestImage st (optVal "preview" "" opts) of Ok (_, v) -> Ok (O.Some v) | Err why -> Err why)
+                    else if fullInfo.width <= 1600 and fullInfo.height <= 1600 then Ok O.None
+                    else (case maybeResizeWithSips (P.join root "tmp") filePath 1600 of
+                        Ok (O.Some tmpPv) ->
+                          r = ingestImage st tmpPv;
+                          _ = F.remove tmpPv;
+                          (case r of Ok (_, v) -> Ok (O.Some v) | Err _ -> Ok O.None)
+                      | _ -> Ok O.None);
+                  case (thumbRes, previewRes) of
+                    (Err why, _) -> PR.fail 1 "ip revise: thumb: {why}"
+                  | (_, Err why) -> PR.fail 1 "ip revise: preview: {why}"
+                  | (Ok (_, thumbVar), Ok optPreview) ->
+                      prevRev = entry.latest;
+                      nextRev = prevRev.rev + 1;
+                      title = if hasOpt "title" opts then optVal "title" prevRev.title opts else prevRev.title;
+                      desc = if hasOpt "desc" opts then optVal "desc" prevRev.description opts else prevRev.description;
+                      tags = if hasOpt "tags" opts then parseTags (optVal "tags" "" opts) else prevRev.tags;
+                      vis = if hasOpt "visibility" opts then optVal "visibility" prevRev.visibility opts else prevRev.visibility;
+                      rec = Log.RecRevise {
+                        id = id, rev = nextRev, prev = prevRev.full.hash, pubkey = pubHex,
+                        title = title, description = desc, tags = tags, visibility = vis,
+                        mime = fullInfo.mime, ext = fullInfo.ext,
+                        width = fullInfo.width, height = fullInfo.height,
+                        hasAlpha = fullInfo.hasAlpha,
+                        thumb = thumbVar, preview = optPreview, full = fullVar,
+                        ts = C.now Unit };
+                      case Log.signRecord seedHex rec of
+                        Err why -> PR.fail 1 "ip revise: {why}"
+                      | Ok sr -> (case Log.appendRecord Nil root sr of
+                          Err why -> PR.fail 1 "ip revise: {why}"
+                        | Ok _ -> print "revised {id} to v{nextRev} ({fullInfo.width}x{fullInfo.height} {fullInfo.mime}) /i/{id}/v/{nextRev} /i/{id}/v/{nextRev}?compare={prevRev.rev}"))))).
 
 # ---- ip publish-album --------------------------------------------------------
 
