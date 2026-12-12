@@ -2,15 +2,19 @@
 #
 # Handles:
 #   /health               200 ok\n
+#   /catalogue.json       compact public catalogue JSON for client-side search (ETag, 304)
+#   /register/begin       open registration PoW challenge
+#   /register/finish      PoW + Ed25519 signed Register record submission (Probation tier)
 #   /o/<hash>             immutable content-addressed blob serving (ETag, 304, CORS, 64 KiB streaming)
 #   /f/<id>.<ext>         direct full-image endpoint (410 Gone if tombstoned, 404 if missing)
 #   /t/<id>               direct thumbnail endpoint (410 Gone if tombstoned, 404 if missing)
-#   /upload/...           operator-key upload protocol (begin, have, PUT /upload/<sid>/<hash>, commit)
+#   /upload/...           upload protocol (begin, have, PUT /upload/<sid>/<hash>, commit)
 
 Store = use "store".
 Img = use "image_header".
 Log = use "log".
 Crypto = use "crypto".
+D = use "std/digest".
 H = use "std/http".
 ST = use "std/stream".
 F = use "std/file".
@@ -20,6 +24,9 @@ L = use "std/list".
 O = use "std/option".
 P = use "std/path".
 C = use "std/clock".
+M = use "std/sortedmap".
+
+registerPowBits = 12.
 
 HandlerCfg = Record {
   root : String,
@@ -31,6 +38,8 @@ HandlerCfg = Record {
 makeHandlers : HandlerCfg -> List (String, ST.Reader -> ST.Stream -> String -> O.Option ST.Reader) .
 makeHandlers cfg = [
   ("/health", handleHealth),
+  ("/catalogue.json", handleCatalogue cfg),
+  ("/register/", handleRegister cfg),
   ("/o/", handleObject cfg),
   ("/f/", handleFull cfg),
   ("/t/", handleThumb cfg),
@@ -124,6 +133,110 @@ handleHealth rd conn _ =
           else writeText conn 405 "method not allowed\n";
       O.None.
 
+# ---- /catalogue.json ---------------------------------------------------------
+
+handleCatalogue : HandlerCfg -> ST.Reader -> ST.Stream -> String -> O.Option ST.Reader .
+handleCatalogue cfg rd conn _ =
+  case H.nextRequest H.limits rd of
+    (Err why, _) -> _ = writeText conn (H.refusedStatus why) "bad request: {why}\n"; O.None
+  | (Ok req, _) ->
+      _ = serveCatalogueReq cfg conn req;
+      O.None.
+
+serveCatalogueReq : HandlerCfg -> ST.Stream -> { method : String, path : String, query : String, headers : List (String, String), body : String } -> Unit .
+serveCatalogueReq cfg conn req =
+  if req.method != "GET" and req.method != "HEAD" then
+    writeText conn 405 "method not allowed\n"
+  else case Log.loadCatalogue cfg.operators cfg.root of
+    Err why -> writeText conn 500 "catalogue error: {why}\n"
+  | Ok cat ->
+      etag = "cat-{cat.recordCount}";
+      if etagMatches etag req.headers then
+        writeResp conn 304 [
+          ("etag", "\"{etag}\""),
+          ("cache-control", "public, max-age=30"),
+          ("access-control-allow-origin", "*")] ""
+      else
+        body = if req.method == "HEAD" then "" else J.render (Log.catalogueJson cat);
+        writeResp conn 200 [
+          ("content-type", "application/json"),
+          ("etag", "\"{etag}\""),
+          ("cache-control", "public, max-age=30"),
+          ("access-control-allow-origin", "*"),
+          ("x-content-type-options", "nosniff")] body.
+
+# ---- /register/ (open registration with PoW challenge) -----------------------
+
+handleRegister : HandlerCfg -> ST.Reader -> ST.Stream -> String -> O.Option ST.Reader .
+handleRegister cfg rd conn _ =
+  case H.nextRequest H.limits rd of
+    (Err why, _) -> _ = writeText conn (H.refusedStatus why) "bad request: {why}\n"; O.None
+  | (Ok req, _) ->
+      _ = dispatchRegister cfg conn req;
+      O.None.
+
+dispatchRegister : HandlerCfg -> ST.Stream -> { method : String, path : String, query : String, headers : List (String, String), body : String } -> Unit .
+dispatchRegister cfg conn req =
+  if req.method == "POST" and req.path == "/register/begin" then registerBegin cfg conn req
+  else if req.method == "POST" and req.path == "/register/finish" then registerFinish cfg conn req
+  else writeText conn 404 "unknown register endpoint\n".
+
+registerBegin : HandlerCfg -> ST.Stream -> { method : String, path : String, query : String, headers : List (String, String), body : String } -> Unit .
+registerBegin cfg conn req =
+  case J.parse req.body of
+    Err why -> writeText conn 400 "invalid json: {why}\n"
+  | Ok v ->
+      handle = S.toLower (S.trim (J.stringOr "" "handle" v));
+      pub = J.stringOr "" "pubkey" v;
+      if not (Log.validHandle handle) then writeText conn 400 "invalid handle (3-24 lowercase letters, digits, hyphens)\n"
+      else if strlen pub != 64 then writeText conn 400 "invalid pubkey\n"
+      else case Log.loadCatalogue cfg.operators cfg.root of
+        Err why -> writeText conn 500 "catalogue error: {why}\n"
+      | Ok cat -> (case M.get handle cat.handles of
+          O.Some existing ->
+            if existing != pub then writeText conn 409 "handle @{handle} is already taken\n"
+            else sendChallenge conn handle pub
+        | O.None -> sendChallenge conn handle pub).
+
+sendChallenge : ST.Stream -> String -> String -> Unit .
+sendChallenge conn handle pub =
+  now = C.now Unit;
+  nonce = S.left 24 (D.sha256 "ip/challenge/{handle}/{pub}/{now}/{Sys.timeUs Unit}");
+  writeJson conn 200 (J.object [
+    ("difficulty", J.Integer registerPowBits),
+    ("expires", J.Integer (now + 300)),
+    ("nonce", J.Text nonce)]).
+
+registerFinish : HandlerCfg -> ST.Stream -> { method : String, path : String, query : String, headers : List (String, String), body : String } -> Unit .
+registerFinish cfg conn req =
+  case J.parse req.body of
+    Err why -> writeText conn 400 "invalid json: {why}\n"
+  | Ok v ->
+      handle = S.toLower (S.trim (J.stringOr "" "handle" v));
+      pub = J.stringOr "" "pubkey" v;
+      bio = J.stringOr "" "bio" v;
+      nonce = J.stringOr "" "nonce" v;
+      pow = J.stringOr "" "pow" v;
+      ts = J.intOr 0 "ts" v;
+      sig = J.stringOr "" "sig" v;
+      if not (Log.validHandle handle) or strlen pub != 64 or strlen nonce == 0 or strlen sig != 128 then
+        writeText conn 400 "missing or invalid registration fields\n"
+      else
+        powHash = Log.registerPowHash handle pub nonce pow;
+        if not (Log.validPow registerPowBits powHash) then
+          writeText conn 400 "proof of work does not meet {registerPowBits}-bit difficulty\n"
+        else
+          rec = Log.RecRegister { handle = handle, pubkey = pub, bio = bio, ts = ts };
+          sr = { v = Log.recordVersion, payload = rec, sig = sig };
+          case Log.appendRecord cfg.operators cfg.root sr of
+            Err why -> writeText conn 400 "registration refused: {why}\n"
+          | Ok cat ->
+              tier = Log.trustTier cfg.operators cat pub;
+              writeJson conn 200 (J.object [
+                ("handle", J.Text handle),
+                ("ok", J.Boolean True),
+                ("tier", J.Text tier)]).
+
 # ---- /o/<hash> ---------------------------------------------------------------
 
 handleObject : HandlerCfg -> ST.Reader -> ST.Stream -> String -> O.Option ST.Reader .
@@ -182,7 +295,6 @@ handleThumb cfg rd conn _ =
 
 extractImageId : String -> String .
 extractImageId raw =
-  # strip leading /f/ or /t/ and optional .ext
   part = S.dropLeft 3 raw;
   case S.indexOf "." part of
     O.Some i -> S.left i part
@@ -216,11 +328,7 @@ serveDirectImage cfg conn req wantFull =
                 else
                   streamObject conn (Store.objectPath st variant.hash) size variant.mime variant.hash "public, max-age=300" (req.method == "HEAD").
 
-# ---- /upload/ (operator-key upload protocol) ---------------------------------
-#   POST /upload/begin              {"pubkey":"<hex>","hashes":["<h>",...]} -> {"session":"<id>","missing":[...]}
-#   POST /upload/have               {"hashes":["<h>",...]}                  -> {"have":[...],"missing":[...]}
-#   PUT  /upload/<session>/<hash>   raw image bytes (verified SHA-256 + ImageHeader) -> {"hash":"<h>","width":...,"height":...,"mime":...,"bytes":...}
-#   POST /upload/commit             {"v":"ip/record/v1","payload":{...},"sig":"<hex>"} -> {"ok":true,"records":N}
+# ---- /upload/ (upload protocol: operator, trusted, and probation keys) -------
 
 handleUpload : HandlerCfg -> ST.Reader -> ST.Stream -> String -> O.Option ST.Reader .
 handleUpload cfg rd conn _ =
@@ -239,24 +347,24 @@ dispatchUpload cfg conn req =
   else if req.method == "PUT" and S.startsWith "/upload/" req.path then uploadPut cfg conn req
   else writeText conn 404 "unknown upload endpoint\n".
 
-isAuthorizedOperator : HandlerCfg -> String -> Bool .
-isAuthorizedOperator cfg pub =
-  cfg.operators == Nil or L.member pub cfg.operators.
-
 uploadBegin : HandlerCfg -> ST.Stream -> { method : String, path : String, query : String, headers : List (String, String), body : String } -> Unit .
 uploadBegin cfg conn req =
   case J.parse req.body of
     Err why -> writeText conn 400 "invalid json: {why}\n"
   | Ok v ->
       pub = J.stringOr "" "pubkey" v;
-      if strlen pub == 0 or not (isAuthorizedOperator cfg pub) then
-        writeText conn 403 "uploader key is not allowlisted\n"
-      else
-        hashes = J.stringListField "hashes" v;
-        st = Store.Store cfg.root;
-        missing = L.filter (fn h -> Store.validHash h and not (Store.has st h)) hashes;
-        sid = "up-{C.now Unit}-{Sys.timeUs Unit}";
-        writeJson conn 200 (J.object [("missing", J.strings missing), ("session", J.Text sid)]).
+      case Log.loadCatalogue cfg.operators cfg.root of
+        Err why -> writeText conn 500 "catalogue error: {why}\n"
+      | Ok cat ->
+          if not (Log.canUploadKey cfg.operators cat pub) then
+            writeText conn 403 "uploader key must be registered or allowlisted\n"
+          else
+            hashes = J.stringListField "hashes" v;
+            st = Store.Store cfg.root;
+            missing = L.filter (fn h -> Store.validHash h and not (Store.has st h)) hashes;
+            sid = "up-{C.now Unit}-{Sys.timeUs Unit}";
+            tier = Log.trustTier cfg.operators cat pub;
+            writeJson conn 200 (J.object [("missing", J.strings missing), ("session", J.Text sid), ("tier", J.Text tier)]).
 
 uploadHave : HandlerCfg -> ST.Stream -> { method : String, path : String, query : String, headers : List (String, String), body : String } -> Unit .
 uploadHave cfg conn req =
@@ -271,7 +379,6 @@ uploadHave cfg conn req =
 
 uploadPut : HandlerCfg -> ST.Stream -> { method : String, path : String, query : String, headers : List (String, String), body : String } -> Unit .
 uploadPut cfg conn req =
-  # /upload/<session>/<hash>
   rest = S.dropLeft 8 req.path;
   parts = S.split "/" rest;
   case parts of
@@ -292,6 +399,7 @@ uploadPut cfg conn req =
                   writeJson conn 200 (J.object [
                     ("bytes", J.Integer info.bytes),
                     ("ext", J.Text info.ext),
+                    ("has_alpha", J.Boolean info.hasAlpha),
                     ("hash", J.Text stored),
                     ("height", J.Integer info.height),
                     ("mime", J.Text info.mime),
@@ -302,10 +410,7 @@ uploadCommit cfg conn req =
   case Log.decodeSignedRecord req.body of
     Err why -> writeText conn 400 "invalid record: {why}\n"
   | Ok sr ->
-      pub = Log.pubkeyOf sr.payload;
-      if not (isAuthorizedOperator cfg pub) then
-        writeText conn 403 "signer key is not allowlisted\n"
-      else case Log.appendRecord cfg.operators cfg.root sr of
+      case Log.appendRecord cfg.operators cfg.root sr of
         Err why -> writeText conn 400 "commit refused: {why}\n"
       | Ok cat ->
           writeJson conn 200 (J.object [("ok", J.Boolean True), ("records", J.Integer cat.recordCount)]).

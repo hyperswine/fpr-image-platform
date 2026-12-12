@@ -1,16 +1,18 @@
-# app.fpr -- std/live + std/ui + std/media gallery, image viewer, album viewer,
-#            browser Ed25519 signing (std/signkey), paste/drop upload, copy-link,
-#            and signed browser tombstoning.
+# app.fpr -- std/live + std/ui + std/media gallery, search, albums, viewer,
+#            browser Ed25519 signing (std/signkey), paste/drop single & batch upload,
+#            copy-link, open registration (Probation), and signed tombstoning.
 #
 # Routes:
 #   /                     mixed public gallery + quick paste/drop uploader
+#   /search?q=...         typed metadata search (tag:, -tag:, user:, type:, width:, after:, before:, album:, orientation:, has:transparency)
 #   /i/<id>               image viewer (latest revision) + copy-link + tombstone
 #   /i/<id>/v/<rev>       image viewer (specific revision)
-#   /a/<album-id>         album viewer (ordered member grid)
+#   /a/<album-id>         album viewer (ordered member grid, copy-link, tombstone)
 #   /tag/<tag>            tag-filtered public gallery
 #   /@<handle>            uploader profile gallery
 
 Log = use "log".
+Search = use "search".
 Store = use "store".
 Handlers = use "http_handlers".
 Clip = use "clipboard".
@@ -31,27 +33,36 @@ L = use "std/list".
 O = use "std/option".
 P = use "std/path".
 
-# ---- routing -----------------------------------------------------------------
+# ---- routing & URL state -----------------------------------------------------
 
 Route = Type (
-    GalleryRoute String Int Int
+    GalleryRoute String Int Int String
+  | SearchRoute String String Int Int String
   | ImageRoute String (O.Option Int)
   | AlbumRoute String
-  | TagRoute String String Int Int
-  | HandleRoute String String Int Int
+  | TagRoute String String Int Int String
+  | HandleRoute String String Int Int String
   | NotFoundRoute String
 ).
 
 defaultPerPage = 24.
 
+normalizeSort : String -> String .
+normalizeSort s =
+  if s == "oldest" or s == "largest" or s == "random" then s else "latest".
+
 parseRoute : String -> Route .
 parseRoute url =
   (path, query) = H.splitTarget url;
   params = Enc.query query;
-  sort = paramOr "sort" "latest" params;
+  sort = normalizeSort (paramOr "sort" "latest" params);
   page = clampMin 1 (paramIntOr "page" 1 params);
   perPage = clampRange 1 96 (paramIntOr "per_page" defaultPerPage params);
-  if path == "" or path == "/" then GalleryRoute sort page perPage
+  seed = paramOr "seed" "1" params;
+  if path == "" or path == "/" then GalleryRoute sort page perPage seed
+  else if path == "/search" then
+    q = paramOr "q" "" params;
+    SearchRoute q sort page perPage seed
   else if S.startsWith "/i/" path then parseImageRoute (S.dropLeft 3 path)
   else if S.startsWith "/a/" path then
     id = S.dropLeft 3 path;
@@ -59,10 +70,10 @@ parseRoute url =
   else if S.startsWith "/tag/" path then
     rawTag = S.dropLeft 5 path;
     tag = case Enc.fromUrl rawTag of Ok t -> t | Err _ -> rawTag;
-    if strlen tag > 0 then TagRoute tag sort page perPage else NotFoundRoute path
+    if strlen tag > 0 then TagRoute tag sort page perPage seed else NotFoundRoute path
   else if S.startsWith "/@" path then
     handle = S.dropLeft 2 path;
-    if Log.validHandle handle then HandleRoute handle sort page perPage else NotFoundRoute path
+    if Log.validHandle handle then HandleRoute handle sort page perPage seed else NotFoundRoute path
   else NotFoundRoute path.
 
 parseImageRoute : String -> Route .
@@ -98,31 +109,44 @@ clampMin lo n = if n < lo then lo else n.
 clampRange : Int -> Int -> Int -> Int .
 clampRange lo hi n = if n < lo then lo else if n > hi then hi else n.
 
-# ---- live model & messages ---------------------------------------------------
+buildQueryUrl : String -> String -> String -> Int -> Int -> String -> String .
+buildQueryUrl basePath q sort page perPage seed =
+  qPart = if strlen q > 0 then "q={Enc.url q}&" else "";
+  seedPart = if sort == "random" then "&seed={Enc.url seed}" else "";
+  "{basePath}?{qPart}sort={sort}&page={page}&per_page={perPage}{seedPart}".
+
+# ---- client state & live model -----------------------------------------------
+
+Client = Record {
+  q : String,
+  regHandle : String
+}.
 
 Msg = Type (
     RouteTo String
   | Reload
+  | RunSearch String
   | KeyFound String
   | KeySigned String String
   | KeyFailed String
   | CreateKey
   | SaveKey
   | ForgetKey
+  | RequestRegister String
   | UploadProgress String
   | UploadReady String
   | UploadFailed String
   | ToggleVisibility
   | Copied String
   | CopyFailed String
-  | RequestTombstone String
+  | RequestTombstone String String
   | Noop
 ).
 
+# Queue of records waiting to be signed sequentially by std/signkey (1 for single image/tombstone/register, N+1 for batch album).
 PendingSign = Type (
     NoPending
-  | PendingPublish Log.RecordKind String
-  | PendingTombstone Log.RecordKind String
+  | PendingQueue (List Log.RecordKind) String
 ).
 
 Session = Record {
@@ -170,7 +194,7 @@ sessionSid s = s.sid.
 defaultSession : Int -> Session .
 defaultSession sid = {
   sid = sid,
-  route = GalleryRoute "latest" 1 defaultPerPage,
+  route = GalleryRoute "latest" 1 defaultPerPage "1",
   pubkey = "",
   keyError = "",
   uploadStatus = "",
@@ -179,10 +203,6 @@ defaultSession sid = {
   lastCopied = "",
   pending = NoPending
 }.
-
-isAuthorizedKey : List String -> String -> Bool .
-isAuthorizedKey operators pub =
-  strlen pub == 64 and (operators == Nil or L.member pub operators).
 
 canTombstone : List String -> String -> String -> Bool .
 canTombstone operators pub ownerPub =
@@ -213,46 +233,83 @@ stripExt name =
     O.Some i -> if i > 0 then S.left i trimmed else trimmed
   | O.None -> trimmed.
 
-buildPublishFromManifest : String -> String -> Int -> String -> Result (Log.RecordKind, String) String .
-buildPublishFromManifest pubkey visibility sid manifestJson =
+buildOnePublish : String -> String -> Int -> Int -> J.Value -> Result (Log.RecordKind, String) String .
+buildOnePublish pubkey visibility sid idx v =
+  name = J.stringOr "Screenshot" "name" v;
+  mime = J.stringOr "image/png" "mime" v;
+  ext = J.stringOr (Log.extForMime mime) "ext" v;
+  w = J.intOr 0 "width" v;
+  h = J.intOr 0 "height" v;
+  alpha = J.boolOr False "has_alpha" v;
+  case (J.field "full" v, J.field "thumb" v, parseOptVariantJson "preview" v) of
+    (O.Some fv, O.Some tv, Ok optPv) -> (case (parseVariantJson fv, parseVariantJson tv) of
+        (Ok fullVar, Ok thumbVar) ->
+          ts = C.now Unit;
+          digest = D.sha256 "{fullVar.hash}:{ts}:{sid}:{idx}:{Sys.timeUs Unit}";
+          idLen = if visibility == "unlisted" then 16 else 8;
+          id = "i-{S.left idLen digest}";
+          rec = Log.RecPublish {
+            id = id,
+            rev = 1,
+            prev = "",
+            pubkey = pubkey,
+            title = stripExt name,
+            description = "",
+            tags = Nil,
+            visibility = visibility,
+            mime = mime,
+            ext = ext,
+            width = if w > 0 then w else fullVar.width,
+            height = if h > 0 then h else fullVar.height,
+            hasAlpha = alpha,
+            thumb = thumbVar,
+            preview = optPv,
+            full = fullVar,
+            ts = ts };
+          Ok (rec, id)
+      | (Err why, _) -> Err "full: {why}"
+      | (_, Err why) -> Err "thumb: {why}")
+  | (_, _, Err why) -> Err "preview: {why}"
+  | _ -> Err "upload manifest missing full or thumb variant".
+
+buildBatchGo : String -> String -> Int -> Int -> (vs : List J.Value | measure vs) -> List (Log.RecordKind, String) -> Result (List (Log.RecordKind, String)) String .
+buildBatchGo pubkey vis sid idx vs acc = case vs of
+    Nil -> Ok (L.reverse acc)
+  | v :: rest -> (case buildOnePublish pubkey vis sid idx v of
+      Err why -> Err why
+    | Ok pair -> buildBatchGo pubkey vis sid (idx + 1) rest (pair :: acc)).
+
+buildPublishQueue : String -> String -> Int -> String -> Result (List Log.RecordKind, String) String .
+buildPublishQueue pubkey visibility sid manifestJson =
   if strlen pubkey != 64 then Err "no Ed25519 key available for signing"
   else case J.parse manifestJson of
     Err why -> Err "invalid upload manifest: {why}"
-  | Ok v ->
-      name = J.stringOr "Screenshot" "name" v;
-      mime = J.stringOr "image/png" "mime" v;
-      ext = J.stringOr (Log.extForMime mime) "ext" v;
-      w = J.intOr 0 "width" v;
-      h = J.intOr 0 "height" v;
-      case (J.field "full" v, J.field "thumb" v, parseOptVariantJson "preview" v) of
-        (O.Some fv, O.Some tv, Ok optPv) -> (case (parseVariantJson fv, parseVariantJson tv) of
-            (Ok fullVar, Ok thumbVar) ->
+  | Ok v -> (case J.field "batch" v of
+      O.Some (J.Sequence items) ->
+        (case buildBatchGo pubkey visibility sid 0 items Nil of
+          Err why -> Err why
+        | Ok pairs ->
+            if pairs == Nil then Err "empty upload batch"
+            else
+              recs = L.map (fn p -> case p of (r, _) -> r) pairs;
+              ids = L.map (fn p -> case p of (_, id) -> id) pairs;
+              firstId = O.withDefault "" (L.head ids);
               ts = C.now Unit;
-              digest = D.sha256 "{fullVar.hash}:{ts}:{sid}:{Sys.timeUs Unit}";
-              idLen = if visibility == "unlisted" then 16 else 8;
-              id = "i-{S.left idLen digest}";
-              rec = Log.RecPublish {
-                id = id,
-                rev = 1,
-                prev = "",
+              albId = "a-{S.left (if visibility == "unlisted" then 16 else 8) (D.sha256 "{firstId}:{ts}:{sid}")}";
+              albRec = Log.RecPublishAlbum {
+                id = albId,
                 pubkey = pubkey,
-                title = stripExt name,
+                title = "Album ({L.length ids} images)",
                 description = "",
                 tags = Nil,
                 visibility = visibility,
-                mime = mime,
-                ext = ext,
-                width = if w > 0 then w else fullVar.width,
-                height = if h > 0 then h else fullVar.height,
-                thumb = thumbVar,
-                preview = optPv,
-                full = fullVar,
+                cover = firstId,
+                items = ids,
                 ts = ts };
-              Ok (rec, id)
-          | (Err why, _) -> Err "full: {why}"
-          | (_, Err why) -> Err "thumb: {why}")
-      | (_, _, Err why) -> Err "preview: {why}"
-      | _ -> Err "upload manifest missing full or thumb variant".
+              Ok (L.append recs [albRec], "/a/{albId}"))
+    | _ -> (case buildOnePublish pubkey visibility sid 0 v of
+        Err why -> Err why
+      | Ok (rec, newId) -> Ok ([rec], "/i/{newId}"))) .
 
 # ---- update loop -------------------------------------------------------------
 
@@ -279,8 +336,15 @@ updateMsg sid s msg model = case msg of
   | Reload ->
       cat2 = case Log.loadCatalogue model.operators model.root of Ok c -> c | Err _ -> model.cat;
       ({ model | cat = cat2 }, Nil)
+  | RunSearch rawQ ->
+      q = S.trim rawQ;
+      target = if strlen q == 0 then "/" else "/search?q={Enc.url q}&sort=latest&page=1&per_page={defaultPerPage}";
+      s2 = { s | route = parseRoute target, lastCopied = "" };
+      (putSess s2 model, [Live.Navigate sid target])
   | KeyFound pub ->
-      s2 = { s | pubkey = pub, keyError = "" };
+      tier = Log.trustTier model.operators model.cat pub;
+      vis = if tier == "probation" then "unlisted" else s.uploadVisibility;
+      s2 = { s | pubkey = pub, keyError = "", uploadVisibility = vis };
       (putSess s2 model, [Live.Emit sid "uploader" (Up.order (Up.SetPubkey pub))])
   | KeyFailed why ->
       s2 = { s | keyError = why, uploadStatus = "", pending = NoPending };
@@ -291,32 +355,49 @@ updateMsg sid s msg model = case msg of
       (model, [Live.Emit sid "signkey" (Keys.order (Keys.Save "image.cswine.cloud" "image-platform-key.json"))])
   | ForgetKey ->
       (putSess { s | keyError = "", pending = NoPending } model, [Live.Emit sid "signkey" (Keys.order Keys.Forget)])
+  | RequestRegister rawHandle ->
+      handle = S.toLower (S.trim rawHandle);
+      if strlen s.pubkey != 64 then
+        (putSess { s | keyError = "Create an Ed25519 key before registering a handle." } model, Nil)
+      else if not (Log.validHandle handle) then
+        (putSess { s | keyError = "Handle must be 3-24 lowercase letters, digits, or hyphens." } model, Nil)
+      else
+        rec = Log.RecRegister { handle = handle, pubkey = s.pubkey, bio = "", ts = C.now Unit };
+        s2 = { s | keyError = "", uploadStatus = "Signing registration for @{handle}…", pending = PendingQueue [rec] "" };
+        (putSess s2 model, [Live.Emit sid "signkey" (Keys.order (Keys.Sign (Log.signingMessage rec)))])
   | ToggleVisibility ->
-      nextVis = if s.uploadVisibility == "public" then "unlisted" else "public";
+      tier = Log.trustTier model.operators model.cat s.pubkey;
+      nextVis = if tier == "probation" then "unlisted"
+        else if s.uploadVisibility == "public" then "unlisted" else "public";
       (putSess { s | uploadVisibility = nextVis } model, Nil)
   | UploadProgress status ->
       (putSess { s | uploadStatus = status, uploadError = "" } model, Nil)
   | UploadFailed why ->
       (putSess { s | uploadStatus = "", uploadError = why, pending = NoPending } model, Nil)
   | UploadReady manifestJson ->
-      if not (isAuthorizedKey model.operators s.pubkey) then
-        (putSess { s | uploadStatus = "", uploadError = "Your Ed25519 key is not allowlisted for uploads." } model, Nil)
-      else (case buildPublishFromManifest s.pubkey s.uploadVisibility sid manifestJson of
-        Err why -> (putSess { s | uploadStatus = "", uploadError = why } model, Nil)
-      | Ok (rec, newId) ->
-          s2 = { s | uploadStatus = "Signing publish record…", uploadError = "", pending = PendingPublish rec newId };
-          (putSess s2 model, [Live.Emit sid "signkey" (Keys.order (Keys.Sign (Log.signingMessage rec)))]))
-  | RequestTombstone targetId ->
+      if not (Log.canUploadKey model.operators model.cat s.pubkey) then
+        (putSess { s | uploadStatus = "", uploadError = "Register a handle first (or use an allowlisted operator key) to upload." } model, Nil)
+      else
+        tier = Log.trustTier model.operators model.cat s.pubkey;
+        effVis = if tier == "probation" then "unlisted" else s.uploadVisibility;
+        (case buildPublishQueue s.pubkey effVis sid manifestJson of
+          Err why -> (putSess { s | uploadStatus = "", uploadError = why } model, Nil)
+        | Ok (recs, destUrl) -> (case recs of
+            Nil -> (putSess { s | uploadStatus = "", uploadError = "nothing to sign" } model, Nil)
+          | first :: _ ->
+              s2 = { s | uploadStatus = "Signing {L.length recs} record(s)…", uploadError = "", pending = PendingQueue recs destUrl };
+              (putSess s2 model, [Live.Emit sid "signkey" (Keys.order (Keys.Sign (Log.signingMessage first)))])))
+  | RequestTombstone kind targetId ->
       if strlen s.pubkey != 64 then
-        (putSess { s | keyError = "Create or import an Ed25519 key to delete images." } model, Nil)
+        (putSess { s | keyError = "Create or import an Ed25519 key to delete items." } model, Nil)
       else
         rec = Log.RecTombstone {
           target = targetId,
-          kind = "image",
+          kind = kind,
           pubkey = s.pubkey,
           reason = "deleted in browser",
           ts = C.now Unit };
-        s2 = { s | keyError = "", pending = PendingTombstone rec targetId };
+        s2 = { s | keyError = "", pending = PendingQueue [rec] "" };
         (putSess s2 model, [Live.Emit sid "signkey" (Keys.order (Keys.Sign (Log.signingMessage rec)))])
   | KeySigned pub sig ->
       handleSigned sid s pub sig model
@@ -329,22 +410,25 @@ updateMsg sid s msg model = case msg of
 handleSigned : Int -> Session -> String -> String -> Model -> (Model, List (Live.Cmd Msg)) .
 handleSigned sid s pub sig model = case s.pending of
     NoPending -> (model, Nil)
-  | PendingPublish rec newId ->
+  | PendingQueue Nil _ -> (putSess { s | pending = NoPending } model, Nil)
+  | PendingQueue (rec :: rest) destUrl ->
       sr = { v = Log.recordVersion, payload = rec, sig = sig };
       (case Log.appendRecord model.operators model.root sr of
         Err why ->
-          (putSess { s | uploadStatus = "", uploadError = "Commit refused: {why}", pending = NoPending } model, Nil)
-      | Ok cat2 ->
-          s2 = { s | route = ImageRoute newId O.None, uploadStatus = "", uploadError = "", lastCopied = "", pending = NoPending };
-          (putSess s2 { model | cat = cat2 }, [Live.Navigate sid "/i/{newId}"]))
-  | PendingTombstone rec targetId ->
-      sr = { v = Log.recordVersion, payload = rec, sig = sig };
-      (case Log.appendRecord model.operators model.root sr of
-        Err why ->
-          (putSess { s | keyError = "Tombstone refused: {why}", pending = NoPending } model, Nil)
-      | Ok cat2 ->
-          s2 = { s | keyError = "", pending = NoPending };
-          (putSess s2 { model | cat = cat2 }, Nil)).
+          (putSess { s | uploadStatus = "", uploadError = "Commit refused: {why}", keyError = why, pending = NoPending } model, Nil)
+      | Ok cat2 -> (case rest of
+          nextRec :: _ ->
+            s2 = { s | uploadStatus = "Signing remaining {L.length rest} record(s)…", pending = PendingQueue rest destUrl };
+            (putSess s2 { model | cat = cat2 }, [Live.Emit sid "signkey" (Keys.order (Keys.Sign (Log.signingMessage nextRec)))])
+        | Nil ->
+            tier = Log.trustTier model.operators cat2 s.pubkey;
+            vis = if tier == "probation" then "unlisted" else s.uploadVisibility;
+            if strlen destUrl > 0 then
+              s2 = { s | route = parseRoute destUrl, uploadStatus = "", uploadError = "", keyError = "", lastCopied = "", uploadVisibility = vis, pending = NoPending };
+              (putSess s2 { model | cat = cat2 }, [Live.Navigate sid destUrl])
+            else
+              s2 = { s | uploadStatus = "", uploadError = "", keyError = "", uploadVisibility = vis, pending = NoPending };
+              (putSess s2 { model | cat = cat2 }, Nil))).
 
 project : Int -> Model -> Proj .
 project sid model =
@@ -366,8 +450,9 @@ sameProj a b = a == b.
 
 pageStatus : Proj -> Int .
 pageStatus p = case p.route of
-    GalleryRoute _ _ _ -> 200
-  | TagRoute _ _ _ _ -> 200
+    GalleryRoute _ _ _ _ -> 200
+  | SearchRoute _ _ _ _ _ -> 200
+  | TagRoute _ _ _ _ _ -> 200
   | ImageRoute id optRev ->
       if Log.isTombstoned p.cat id then 410
       else (case optRev of
@@ -376,15 +461,16 @@ pageStatus p = case p.route of
   | AlbumRoute id ->
       if Log.isTombstoned p.cat id then 410
       else (case Log.getAlbum p.cat id of O.Some _ -> 200 | O.None -> 404)
-  | HandleRoute handle _ _ _ ->
+  | HandleRoute handle _ _ _ _ ->
       (case Log.handleFeed p.cat handle False of O.Some _ -> 200 | O.None -> 404)
   | NotFoundRoute _ -> 404.
 
 pageTitle : Proj -> String .
 pageTitle p = case p.route of
-    GalleryRoute _ _ _ -> "Gallery — image.cswine.cloud"
-  | TagRoute tag _ _ _ -> "#{tag} — image.cswine.cloud"
-  | HandleRoute handle _ _ _ -> "@{handle} — image.cswine.cloud"
+    GalleryRoute _ _ _ _ -> "Gallery — image.cswine.cloud"
+  | SearchRoute q _ _ _ _ -> if strlen q > 0 then "Search: {q} — image.cswine.cloud" else "Search — image.cswine.cloud"
+  | TagRoute tag _ _ _ _ -> "#{tag} — image.cswine.cloud"
+  | HandleRoute handle _ _ _ _ -> "@{handle} — image.cswine.cloud"
   | ImageRoute id _ ->
       (case Log.getImage p.cat id of
           O.Some e -> "{e.latest.title} — image.cswine.cloud"
@@ -399,7 +485,8 @@ pageTitle p = case p.route of
 
 viewTree : Proj -> G.Node .
 viewTree p =
-  UI.page UI.night { UI.stack | gap = 4, pad = 4 } [
+  initQ = case p.route of SearchRoute q _ _ _ _ -> q | _ -> "";
+  UI.pageWith UI.night { UI.stack | gap = 4, pad = 4 } (G.locals @Client { q = initQ, regHandle = "" }) [
     headerBar p,
     mainContent p].
 
@@ -409,17 +496,22 @@ headerBar p =
     UI.hstack { UI.stack | align = UI.Center, gap = 3 } [
       UI.link { UI.txt | size = UI.Title, tone = UI.Ink } "/" "image.cswine.cloud",
       UI.badge UI.Accent "FP-RISC"],
+    UI.hstack { UI.stack | align = UI.Center, gap = 2 } [
+      UI.input { UI.field | kind = UI.Search, placeholder = "Search (tag:pcb type:png width:>=800…)", fill = UI.Natural } [
+        G.bind @Client.q,
+        G.enterWith @Msg RunSearch @Client.q,
+        G.utilities [G.Width (G.Px 280)]],
+      UI.button { UI.btn | kind = UI.Plain, size = UI.Caption } [G.sendWith @Msg RunSearch @Client.q] "Search"],
     UI.hstack { UI.stack | align = UI.Center, gap = 3, wrap = True } [
-      UI.link { UI.txt | size = UI.Tag, tone = UI.Muted } "/?sort=latest" "Latest",
-      UI.link { UI.txt | size = UI.Tag, tone = UI.Muted } "/?sort=oldest" "Oldest",
       keyStatusPill p,
-      UI.label { UI.txt | size = UI.Caption, tone = UI.Faint } "{p.cat.recordCount} log records"]].
+      UI.label { UI.txt | size = UI.Caption, tone = UI.Faint } "{p.cat.recordCount} records"]].
 
 keyStatusPill : Proj -> G.Node .
 keyStatusPill p =
   if strlen p.pubkey == 64 then
-    UI.hstack { UI.stack | align = UI.Center, gap = 2 } [
-      UI.badge UI.Accent "Key {Log.handleForPubkey p.cat p.pubkey}",
+    tier = Log.trustTier p.operators p.cat p.pubkey;
+    UI.hstack { UI.stack | align = UI.Center, gap = 2, wrap = True } [
+      UI.badge UI.Accent "{Log.handleForPubkey p.cat p.pubkey} · {tier}",
       UI.button { UI.btn | kind = UI.Quiet, size = UI.Caption } (Clip.copyText "Public key" p.pubkey) "Copy pubkey",
       UI.button { UI.btn | kind = UI.Quiet, size = UI.Caption } [G.send @Msg SaveKey] "Export",
       UI.button { UI.btn | kind = UI.Quiet, size = UI.Caption } [G.send @Msg ForgetKey] "Forget"]
@@ -431,66 +523,106 @@ keyStatusPill p =
 uploadPanel : Proj -> G.Node .
 uploadPanel p =
   hasKey = strlen p.pubkey == 64;
-  allowed = isAuthorizedKey p.operators p.pubkey;
+  tier = Log.trustTier p.operators p.cat p.pubkey;
+  canUp = Log.canUploadKey p.operators p.cat p.pubkey;
+  (probCount, _) = Log.probationUsage p.cat p.pubkey;
   UI.cardWith { UI.panel | gap = 3, pad = 4 } (L.append Up.dropZone [
     G.utilities [G.BorderStyle G.DashedBorder, G.BorderWidth (G.Px 1), G.BorderColour (G.ThemeColour G.Line)]]) [
     UI.hstack { UI.stack | justify = UI.Between, align = UI.Center, wrap = True, gap = 2 } [
       UI.vstack { UI.stack | gap = 1 } [
-        UI.label { UI.txt | size = UI.Strong } "Quick Upload (Paste, Drop, or Pick)",
-        UI.label { UI.txt | size = UI.Caption, tone = UI.Muted } "Press Cmd+V / Ctrl+V anywhere, drag an image here, or choose a PNG/JPEG/WebP file. EXIF/GPS metadata is stripped in your browser before hashing."],
+        UI.label { UI.txt | size = UI.Strong } "Quick Upload (Paste, Drop, or Pick — multiple files create an album)",
+        UI.label { UI.txt | size = UI.Caption, tone = UI.Muted } "Press Cmd+V / Ctrl+V anywhere, drag one or more images here, or pick files. EXIF/GPS metadata is stripped in your browser before hashing."],
       UI.hstack { UI.stack | align = UI.Center, gap = 2 } [
         UI.button { UI.btn | kind = UI.Pill, size = UI.Caption } [G.send @Msg ToggleVisibility] "Visibility: {p.uploadVisibility}",
         UI.input UI.field Up.fileInput]],
     if not hasKey then
       UI.label { UI.txt | size = UI.Caption, tone = UI.Muted } "Create or import an Ed25519 key in the header to sign uploads."
-    else if not allowed then
-      UI.label { UI.txt | size = UI.Caption, tone = UI.Danger } "Key {S.left 12 p.pubkey}… is not in the operator allowlist (keys.txt)."
+    else if tier == "anonymous" then
+      UI.hstack { UI.stack | align = UI.Center, gap = 2, wrap = True } [
+        UI.label { UI.txt | size = UI.Caption, tone = UI.Muted } "Register a handle to start uploading (Probation tier: unlisted, up to 20 images):",
+        UI.input { UI.field | placeholder = "handle (3-24 chars)", fill = UI.Natural } [
+          G.bind @Client.regHandle,
+          G.enterWith @Msg RequestRegister @Client.regHandle,
+          G.utilities [G.Width (G.Px 180)]],
+        UI.button { UI.btn | kind = UI.Primary, size = UI.Caption } [G.sendWith @Msg RequestRegister @Client.regHandle] "Register"]
+    else if tier == "probation" then
+      UI.label { UI.txt | size = UI.Caption, tone = UI.Muted } "Probation account ({probCount}/{Log.probationMaxImages} images used) — uploads are unlisted until granted trusted status."
+    else if not canUp then
+      UI.label { UI.txt | size = UI.Caption, tone = UI.Danger } "Account upload privileges are currently {tier}."
     else UI.none Unit,
-    if strlen p.uploadStatus > 0 then
-      UI.badge UI.Accent p.uploadStatus
-    else UI.none Unit,
-    if strlen p.uploadError > 0 then
-      UI.label { UI.txt | size = UI.Caption, tone = UI.Danger } p.uploadError
-    else UI.none Unit,
-    if strlen p.keyError > 0 then
-      UI.label { UI.txt | size = UI.Caption, tone = UI.Danger } p.keyError
-    else UI.none Unit].
+    if strlen p.uploadStatus > 0 then UI.badge UI.Accent p.uploadStatus else UI.none Unit,
+    if strlen p.uploadError > 0 then UI.label { UI.txt | size = UI.Caption, tone = UI.Danger } p.uploadError else UI.none Unit,
+    if strlen p.keyError > 0 then UI.label { UI.txt | size = UI.Caption, tone = UI.Danger } p.keyError else UI.none Unit].
 
 mainContent : Proj -> G.Node .
 mainContent p = case p.route of
-    GalleryRoute sort page perPage ->
-      items = Log.publicFeed p.cat (sort == "oldest");
+    GalleryRoute sort page perPage seed ->
+      items = Log.publicFeedSorted p.cat sort seed;
       UI.vstack { UI.stack | gap = 4 } [
         uploadPanel p,
-        galleryView p.cat "Gallery" "" "/" sort page perPage items]
-  | TagRoute tag sort page perPage ->
-      items = Log.tagFeed p.cat tag (sort == "oldest");
-      galleryView p.cat "#{tag}" "Tagged with #{tag}" "/tag/{Enc.url tag}" sort page perPage items
-  | HandleRoute handle sort page perPage -> (case Log.handleFeed p.cat handle (sort == "oldest") of
+        galleryView p.cat "Gallery" "" "/" "" sort page perPage seed items]
+  | SearchRoute q sort page perPage seed ->
+      items = Search.searchCatalogue p.cat q sort seed;
+      sub = if strlen q > 0 then "Query: {q} · Filters: tag:, -tag:, user:, type:, width:>=, after:, before:, album:, orientation:, has:transparency"
+        else "Filters: tag:, -tag:, user:, type:, width:>=, after:, before:, album:, orientation:, has:transparency";
+      galleryView p.cat "Search" sub "/search" q sort page perPage seed items
+  | TagRoute tag sort page perPage seed ->
+      items = Log.tagFeedSorted p.cat tag sort seed;
+      galleryView p.cat "#{tag}" "Tagged with #{tag}" "/tag/{Enc.url tag}" "" sort page perPage seed items
+  | HandleRoute handle sort page perPage seed -> (case Log.handleFeedSorted p.cat handle sort seed of
         O.None -> problemCard "404 Not Found" "No uploader @{handle} was found."
-      | O.Some items -> galleryView p.cat "@{handle}" "Uploads by @{handle}" "/@{handle}" sort page perPage items)
+      | O.Some items -> galleryView p.cat "@{handle}" "Uploads by @{handle}" "/@{handle}" "" sort page perPage seed items)
   | ImageRoute id optRev -> imageView p id optRev
-  | AlbumRoute id -> albumView p.cat id
+  | AlbumRoute id -> albumView p id
   | NotFoundRoute path -> problemCard "404 Not Found" "No page exists at {path}.".
 
-galleryView : Log.Catalogue -> String -> String -> String -> String -> Int -> Int -> List Log.FeedItem -> G.Node .
-galleryView cat heading subtitle basePath sort page perPage items =
+sortBar : String -> String -> String -> Int -> String -> G.Node .
+sortBar basePath q sort perPage seed =
+  nextSeed = str (C.now Unit);
+  UI.hstack { UI.stack | justify = UI.Between, align = UI.Center, wrap = True, gap = 3 } [
+    UI.hstack { UI.stack | align = UI.Center, gap = 2, wrap = True } [
+      UI.label { UI.txt | size = UI.Caption, tone = UI.Faint } "Sort:",
+      sortLink basePath q "latest" sort perPage seed "Latest",
+      sortLink basePath q "oldest" sort perPage seed "Oldest",
+      sortLink basePath q "largest" sort perPage seed "Largest",
+      sortLink basePath q "random" sort perPage (if sort == "random" then nextSeed else seed) "Random"],
+    UI.hstack { UI.stack | align = UI.Center, gap = 2 } [
+      UI.label { UI.txt | size = UI.Caption, tone = UI.Faint } "Per page:",
+      perPageLink basePath q sort 12 perPage seed,
+      perPageLink basePath q sort 24 perPage seed,
+      perPageLink basePath q sort 48 perPage seed,
+      perPageLink basePath q sort 96 perPage seed]].
+
+sortLink : String -> String -> String -> String -> Int -> String -> String -> G.Node .
+sortLink basePath q target current perPage seed label =
+  tone = if target == current then UI.Accent else UI.Muted;
+  UI.link { UI.txt | size = UI.Tag, tone = tone } (buildQueryUrl basePath q target 1 perPage seed) label.
+
+perPageLink : String -> String -> String -> Int -> Int -> String -> G.Node .
+perPageLink basePath q sort n current seed =
+  tone = if n == current then UI.Accent else UI.Muted;
+  UI.link { UI.txt | size = UI.Tag, tone = tone } (buildQueryUrl basePath q sort 1 n seed) (str n).
+
+galleryView : Log.Catalogue -> String -> String -> String -> String -> String -> Int -> Int -> String -> List Log.FeedItem -> G.Node .
+galleryView cat heading subtitle basePath q sort page perPage seed items =
   total = L.length items;
-  start = (page - 1) * perPage;
-  slice = L.take perPage (L.drop start items);
   pages = if total == 0 then 1 else (total + perPage - 1) / perPage;
+  curPage = clampRange 1 pages page;
+  start = (curPage - 1) * perPage;
+  slice = L.take perPage (L.drop start items);
   UI.vstack { UI.stack | gap = 4 } [
     UI.hstack { UI.stack | justify = UI.Between, align = UI.Baseline, wrap = True, gap = 2 } [
       UI.vstack { UI.stack | gap = 1 } [
         UI.label { UI.txt | size = UI.Heading } heading,
         if strlen subtitle > 0 then UI.label { UI.txt | size = UI.Caption, tone = UI.Muted } subtitle else UI.none Unit],
-      UI.label { UI.txt | size = UI.Caption, tone = UI.Muted } "{total} item(s) · page {page} of {pages}"],
+      UI.label { UI.txt | size = UI.Caption, tone = UI.Muted } "{total} item(s) · page {curPage} of {pages}"],
+    sortBar basePath q sort perPage seed,
     if slice == Nil then
       UI.card UI.panel [
-        UI.label { UI.txt | size = UI.Body, tone = UI.Muted } "No public images yet. Paste a screenshot above or publish one with `ip publish`."]
+        UI.label { UI.txt | size = UI.Body, tone = UI.Muted } "No matching public items."]
     else
       UI.hstack { UI.stack | gap = 4, wrap = True, align = UI.Start } (L.map (feedCard cat) slice),
-    pagerBar basePath sort page perPage pages].
+    pagerBar basePath q sort curPage perPage pages seed].
 
 feedCard : Log.Catalogue -> Log.FeedItem -> G.Node .
 feedCard cat item = case item of
@@ -518,7 +650,6 @@ feedCard cat item = case item of
               UI.label { UI.txt | size = UI.Caption, tone = UI.Muted } "Album",
               UI.badge UI.Accent "{L.length alb.items} images"]]]).
 
-# Full-frame (un-cropped) thumbnail box using G.Contain so framing matches the original.
 thumbFrame : String -> String -> Int -> Int -> G.Node .
 thumbFrame src alt w h =
   UI.element "div" [G.utilities [
@@ -528,16 +659,33 @@ thumbFrame src alt w h =
     Media.image { Media.still | src = src, alt = alt, width = w, height = h, fit = G.Contain, lazy = True }
       [G.utilities [G.MaxHeight (G.Px 180), G.MaxWidth (G.Pct 100), G.Width G.Auto, G.Height G.Auto]]].
 
-pagerBar : String -> String -> Int -> Int -> Int -> G.Node .
-pagerBar basePath sort page perPage pages =
+pageWindow : Int -> Int -> List Int .
+pageWindow cur pages =
+  lo = clampMin 1 (cur - 2);
+  hi = if cur + 2 > pages then pages else cur + 2;
+  nums = rangeInts lo hi;
+  withFirst = if lo > 1 then 1 :: nums else nums;
+  if hi < pages then L.append withFirst [pages] else withFirst.
+
+rangeInts : Int -> Int -> List Int .
+rangeInts lo hi = if lo > hi then Nil else rangeGo lo hi Nil.
+
+rangeGo : (i : Int | measure (hi - i + 1)) -> (hi : Int) -> List Int -> List Int .
+rangeGo i hi acc | i > hi = L.reverse acc.
+rangeGo i hi acc = rangeGo (i + 1) hi (i :: acc).
+
+pagerBar : String -> String -> String -> Int -> Int -> Int -> String -> G.Node .
+pagerBar basePath q sort page perPage pages seed =
   if pages <= 1 then UI.none Unit
   else
-    UI.hstack { UI.stack | gap = 3, align = UI.Center } [
-      if page > 1 then UI.link { UI.txt | size = UI.Tag, tone = UI.Accent } "{basePath}?sort={sort}&page={page - 1}&per_page={perPage}" "← Previous"
-      else UI.label { UI.txt | size = UI.Tag, tone = UI.Faint } "← Previous",
-      UI.label { UI.txt | size = UI.Caption, tone = UI.Muted } "Page {page} / {pages}",
-      if page < pages then UI.link { UI.txt | size = UI.Tag, tone = UI.Accent } "{basePath}?sort={sort}&page={page + 1}&per_page={perPage}" "Next →"
-      else UI.label { UI.txt | size = UI.Tag, tone = UI.Faint } "Next →"].
+    prevNode = if page > 1 then UI.link { UI.txt | size = UI.Tag, tone = UI.Accent } (buildQueryUrl basePath q sort (page - 1) perPage seed) "← Previous"
+      else UI.label { UI.txt | size = UI.Tag, tone = UI.Faint } "← Previous";
+    nextNode = if page < pages then UI.link { UI.txt | size = UI.Tag, tone = UI.Accent } (buildQueryUrl basePath q sort (page + 1) perPage seed) "Next →"
+      else UI.label { UI.txt | size = UI.Tag, tone = UI.Faint } "Next →";
+    numNodes = L.map (fn n ->
+      if n == page then UI.badge UI.Accent (str n)
+      else UI.link { UI.txt | size = UI.Tag, tone = UI.Muted } (buildQueryUrl basePath q sort n perPage seed) (str n)) (pageWindow page pages);
+    UI.hstack { UI.stack | gap = 3, align = UI.Center, wrap = True } (prevNode :: L.append numNodes [nextNode]).
 
 # ---- image viewer (/i/<id> and /i/<id>/v/<rev>) ------------------------------
 
@@ -595,7 +743,7 @@ imageView p id optRev =
                     UI.linkOut { UI.txt | size = UI.Tag, tone = UI.Muted } "/o/{rev.full.hash}" "Immutable blob (/o/{S.left 12 rev.full.hash}…)",
                     UI.linkOut { UI.txt | size = UI.Tag, tone = UI.Muted } "/t/{rev.id}" "Thumbnail (/t/{rev.id})"],
                   if canTombstone p.operators p.pubkey rev.pubkey then
-                    UI.button { UI.btn | kind = UI.Destructive, size = UI.Caption } [G.send @Msg (RequestTombstone rev.id)] "Delete (Tombstone)"
+                    UI.button { UI.btn | kind = UI.Destructive, size = UI.Caption } [G.send @Msg (RequestTombstone "image" rev.id)] "Delete (Tombstone)"
                   else UI.none Unit],
                 if strlen p.keyError > 0 then
                   UI.label { UI.txt | size = UI.Caption, tone = UI.Danger } p.keyError
@@ -612,8 +760,9 @@ tagLink tag =
 
 # ---- album viewer (/a/<album-id>) --------------------------------------------
 
-albumView : Log.Catalogue -> String -> G.Node .
-albumView cat id =
+albumView : Proj -> String -> G.Node .
+albumView p id =
+  cat = p.cat;
   if Log.isTombstoned cat id then
     problemCard "410 Gone" "Album {id} has been removed."
   else case Log.getAlbum cat id of
@@ -623,7 +772,12 @@ albumView cat id =
       UI.vstack { UI.stack | gap = 4 } [
         UI.hstack { UI.stack | justify = UI.Between, align = UI.Center, wrap = True, gap = 2 } [
           UI.link { UI.txt | size = UI.Tag, tone = UI.Accent } "/" "← Back to gallery",
-          UI.badge UI.Accent "{L.length members} images"],
+          UI.hstack { UI.stack | gap = 2, align = UI.Center } [
+            UI.badge UI.Accent "{L.length members} images",
+            UI.button { UI.btn | kind = UI.Primary, size = UI.Caption } (Clip.copyPath "Album link" "/a/{alb.id}") "Copy album link",
+            if canTombstone p.operators p.pubkey alb.pubkey then
+              UI.button { UI.btn | kind = UI.Destructive, size = UI.Caption } [G.send @Msg (RequestTombstone "album" alb.id)] "Delete album"
+            else UI.none Unit]],
         UI.vstack { UI.stack | gap = 1 } [
           UI.label { UI.txt | size = UI.Title } (if strlen alb.title > 0 then alb.title else alb.id),
           if strlen alb.description > 0 then UI.label { UI.txt | size = UI.Body, tone = UI.Muted, pre = True } alb.description else UI.none Unit,

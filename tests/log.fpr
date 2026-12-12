@@ -1,4 +1,5 @@
-# tests/log.fpr -- Ed25519 signing/verification, control log replay, revisions, albums, and tombstones.
+# tests/log.fpr -- Ed25519 signing/verification, control log replay, revisions,
+#                  albums, tombstones, Probation/Grant trust tiers, and PoW checks.
 Crypto = use "../src/crypto".
 Log = use "../src/log".
 Test = use "std/test".
@@ -16,7 +17,6 @@ isErr r = case r of Ok _ -> False | Err _ -> True.
 
 main =
   dir = "build/test-log-{Sys.timeUs Unit}";
-  # Deterministic 32-byte test seeds
   seed1Hex = D.sha256 "seed-operator-1";
   seed2Hex = D.sha256 "seed-other-2";
   pub1 = mustOk "pub1" (Crypto.publicKeyHex seed1Hex);
@@ -35,7 +35,7 @@ main =
   v2 = { hash = h2, width = 800, height = 600, bytes = 4800, mime = "image/png" };
   v3 = { hash = h3, width = 800, height = 600, bytes = 4900, mime = "image/png" };
 
-  # 1. Register handle
+  # 1. Register operator handle
   regRec = mustOk "sign reg" (Log.signRecord seed1Hex (Log.RecRegister { handle = "jason", pubkey = pub1, bio = "builder", ts = 100 }));
   _ = mustOk "append reg" (Log.appendRecord [pub1] dir regRec);
 
@@ -43,14 +43,14 @@ main =
   pubRec1 = mustOk "sign pub1" (Log.signRecord seed1Hex (Log.RecPublish {
     id = "img1", rev = 1, prev = "", pubkey = pub1, title = "Sunset",
     description = "Harbour", tags = ["sky", "sydney"], visibility = "public",
-    mime = "image/png", ext = "png", width = 800, height = 600,
+    mime = "image/png", ext = "png", width = 800, height = 600, hasAlpha = True,
     thumb = v1, preview = O.None, full = v2, ts = 200 }));
   _ = mustOk "append pub1" (Log.appendRecord [pub1] dir pubRec1);
 
   pubRec2 = mustOk "sign pub2" (Log.signRecord seed1Hex (Log.RecPublish {
     id = "img2", rev = 1, prev = "", pubkey = pub1, title = "Bridge",
     description = "", tags = ["sydney"], visibility = "public",
-    mime = "image/png", ext = "png", width = 800, height = 600,
+    mime = "image/png", ext = "png", width = 800, height = 600, hasAlpha = False,
     thumb = v1, preview = O.None, full = v2, ts = 210 }));
   _ = mustOk "append pub2" (Log.appendRecord [pub1] dir pubRec2);
 
@@ -58,7 +58,7 @@ main =
   revRec1 = mustOk "sign rev1" (Log.signRecord seed1Hex (Log.RecRevise {
     id = "img1", rev = 2, prev = h2, pubkey = pub1, title = "Sunset v2",
     description = "Harbour edited", tags = ["sky", "sydney"], visibility = "public",
-    mime = "image/png", ext = "png", width = 800, height = 600,
+    mime = "image/png", ext = "png", width = 800, height = 600, hasAlpha = True,
     thumb = v1, preview = O.None, full = v3, ts = 220 }));
   _ = mustOk "append rev1" (Log.appendRecord [pub1] dir revRec1);
 
@@ -66,7 +66,7 @@ main =
   unauthRev = mustOk "sign unauth" (Log.signRecord seed2Hex (Log.RecRevise {
     id = "img1", rev = 3, prev = h3, pubkey = pub2, title = "Hijack",
     description = "", tags = Nil, visibility = "public",
-    mime = "image/png", ext = "png", width = 800, height = 600,
+    mime = "image/png", ext = "png", width = 800, height = 600, hasAlpha = False,
     thumb = v1, preview = O.None, full = v3, ts = 230 }));
   unauthRes = Log.appendRecord [pub1] dir unauthRev;
 
@@ -81,25 +81,62 @@ main =
   skyFeed = Log.tagFeed catBefore "sky" False;
   refsBefore = Log.referencedHashes catBefore;
 
-  # 6. Tombstone img1
+  # 6. Probation & Grant lifecycle for pub2
+  reg2 = mustOk "reg2" (Log.signRecord seed2Hex (Log.RecRegister { handle = "newcomer", pubkey = pub2, bio = "", ts = 241 }));
+  catP1 = mustOk "apply reg2" (Log.applyRecord [pub1] catBefore reg2);
+  tierProb = Log.trustTier [pub1] catP1 pub2;
+
+  # Probation user cannot publish public image
+  probPub = mustOk "prob pub" (Log.signRecord seed2Hex (Log.RecPublish {
+    id = "p-pub", rev = 1, prev = "", pubkey = pub2, title = "Too Early",
+    description = "", tags = Nil, visibility = "public",
+    mime = "image/png", ext = "png", width = 400, height = 300, hasAlpha = False,
+    thumb = v1, preview = O.None, full = v1, ts = 242 }));
+  probPubRefused = isErr (Log.applyRecord [pub1] catP1 probPub);
+
+  # Probation user CAN publish unlisted image
+  probUnl = mustOk "prob unl" (Log.signRecord seed2Hex (Log.RecPublish {
+    id = "p-unl", rev = 1, prev = "", pubkey = pub2, title = "Unlisted OK",
+    description = "", tags = Nil, visibility = "unlisted",
+    mime = "image/png", ext = "png", width = 400, height = 300, hasAlpha = False,
+    thumb = v1, preview = O.None, full = v1, ts = 243 }));
+  catP2 = mustOk "apply prob unl" (Log.applyRecord [pub1] catP1 probUnl);
+
+  # Public album referencing unlisted image must be rejected
+  badAlb = mustOk "bad alb" (Log.signRecord seed1Hex (Log.RecPublishAlbum {
+    id = "bad-alb", pubkey = pub1, title = "Leak", description = "",
+    tags = Nil, visibility = "public", cover = "p-unl", items = ["p-unl"], ts = 244 }));
+  badAlbRefused = isErr (Log.applyRecord [pub1] catP2 badAlb);
+
+  # Operator promotes pub2 to Trusted -> public publish now succeeds
+  grantRec = mustOk "grant" (Log.signRecord seed1Hex (Log.RecGrant {
+    pubkey = pub2, role = "trusted", grantedBy = pub1, note = "verified", ts = 245 }));
+  catP3 = mustOk "apply grant" (Log.applyRecord [pub1] catP2 grantRec);
+  tierTrusted = Log.trustTier [pub1] catP3 pub2;
+  trustedPubOk = not (isErr (Log.applyRecord [pub1] catP3 probPub));
+
+  # 7. Tombstone img1
   tombRec = mustOk "sign tomb" (Log.signRecord seed1Hex (Log.RecTombstone {
     target = "img1", kind = "image", pubkey = pub1, reason = "deleted by user", ts = 250 }));
   catAfter = mustOk "append tomb" (Log.appendRecord [pub1] dir tombRec);
   refsAfter = Log.referencedHashes catAfter;
 
-  # 7. Browser std/signkey-prefixed Ed25519 signature must also verify
+  # 8. Browser std/signkey-prefixed Ed25519 signature must also verify
   browserPayload = Log.RecPublish {
     id = "img-browser-1", rev = 1, prev = "", pubkey = pub1, title = "Pasted Screenshot",
     description = "", tags = Nil, visibility = "public",
-    mime = "image/png", ext = "png", width = 800, height = 600,
+    mime = "image/png", ext = "png", width = 800, height = 600, hasAlpha = True,
     thumb = v1, preview = O.None, full = v2, ts = 260 };
   browserSig = mustOk "browser sig" (Crypto.signHex seed1Hex (strcat "fpr-signkey/v1\n" (Log.signingMessage browserPayload)));
   browserRec = { v = Log.recordVersion, payload = browserPayload, sig = browserSig };
   browserVerifyRes = Log.verifyRecord browserRec;
 
-  # 8. Tampered signature must fail verifyRecord
+  # 9. Tampered signature must fail verifyRecord
   tampered = { pubRec1 | sig = D.sha256 "bad" + D.sha256 "sig" };
   tamperedRes = Log.verifyRecord tampered;
+
+  # 10. PoW leading-zero-bits check
+  powOk = Log.validPow 12 "000f1234" and not (Log.validPow 12 "001f1234");
 
   _ = F.removeAll dir;
   Test.run [
@@ -109,6 +146,12 @@ main =
     Test.that "unauthorized revision is rejected" (isErr unauthRes),
     Test.that "tampered record signature is rejected" (isErr tamperedRes),
     Test.that "browser std/signkey-prefixed Ed25519 record verifies" (not (isErr browserVerifyRes)),
+    Test.equal "new registered user starts in probation tier" "probation" tierProb,
+    Test.that "probation user cannot publish public image" probPubRefused,
+    Test.that "public album cannot reference unlisted image" badAlbRefused,
+    Test.equal "operator Grant promotes user to trusted tier" "trusted" tierTrusted,
+    Test.that "trusted user can publish public image" trustedPubOk,
+    Test.that "PoW leading-zero-bits check works" powOk,
     Test.equal "catalogue replays all 5 valid records" 5 catBefore.recordCount,
     Test.equal "handle resolves for registered pubkey" "@jason" (Log.handleForPubkey catBefore pub1),
     Test.equal "img1 latest rev is 2" (O.Some 2) (O.map (fn e -> e.latest.rev) (Log.getImage catBefore "img1")),

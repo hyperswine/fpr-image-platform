@@ -1,0 +1,237 @@
+# search.fpr -- typed metadata search parser & evaluator over Log.Catalogue.
+#
+# Supported typed filters (matching proposal section 9):
+#   tag:<t>                  must have tag <t> (case-insensitive)
+#   -tag:<t>                 must NOT have tag <t>
+#   user:<handle>            uploaded by @<handle> (leading @ optional)
+#   type:<png|jpg|jpeg|webp> MIME/extension filter
+#   width:>=<n>, width:<=<n> minimum / maximum width in px
+#   height:>=<n>, height:<=<n>
+#   after:<YYYY-MM-DD>       ts >= start of UTC date
+#   before:<YYYY-MM-DD>      ts <= end of UTC date
+#   album:<id>               belongs to album <id> (or is album <id>)
+#   orientation:<landscape|portrait|square>
+#   has:transparency         image has alpha channel
+#   "quoted phrase" / words  case-insensitive match across title, description, tags, handle, id
+
+Log = use "log".
+S = use "std/string".
+L = use "std/list".
+O = use "std/option".
+M = use "std/sortedmap".
+
+Query = Record {
+  terms : List String,
+  tags : List String,
+  excludeTags : List String,
+  user : O.Option String,
+  mimeType : O.Option String,
+  minWidth : O.Option Int,
+  maxWidth : O.Option Int,
+  minHeight : O.Option Int,
+  maxHeight : O.Option Int,
+  afterTs : O.Option Int,
+  beforeTs : O.Option Int,
+  albumId : O.Option String,
+  orientation : O.Option String,
+  requireAlpha : Bool
+}.
+
+emptyQuery : Query .
+emptyQuery = {
+  terms = Nil,
+  tags = Nil,
+  excludeTags = Nil,
+  user = O.None,
+  mimeType = O.None,
+  minWidth = O.None,
+  maxWidth = O.None,
+  minHeight = O.None,
+  maxHeight = O.None,
+  afterTs = O.None,
+  beforeTs = O.None,
+  albumId = O.None,
+  orientation = O.None,
+  requireAlpha = False
+}.
+
+# ---- tokenizer (preserves "quoted phrases") ----------------------------------
+
+tokenize : String -> List String .
+tokenize s = L.reverse (tokGo s 0 (strlen s) False "" Nil).
+
+tokGo : String -> (i : Int | measure (n - i)) -> (n : Int) -> Bool -> String -> List String -> List String .
+tokGo s i n inQuote cur acc | i >= n = if strlen cur > 0 then cur :: acc else acc.
+tokGo s i n inQuote cur acc =
+  c = charAt s i;
+  if c == 34 then tokGo s (i + 1) n (not inQuote) cur acc
+  else if not inQuote and (c == 32 or c == 9 or c == 10 or c == 13) then
+    acc2 = if strlen cur > 0 then cur :: acc else acc;
+    tokGo s (i + 1) n False "" acc2
+  else
+    tokGo s (i + 1) n inQuote (strcat cur (chr c)) acc.
+
+# ---- Gregorian YYYY-MM-DD -> UTC Unix timestamp ------------------------------
+
+parseIsoDate : String -> Bool -> O.Option Int .
+parseIsoDate s endOfDay =
+  parts = S.split "-" s;
+  case parts of
+    ys :: rest1 -> (case rest1 of
+        ms :: rest2 -> (case rest2 of
+            ds :: Nil -> (case (S.toInt ys, S.toInt ms, S.toInt ds) of
+                (Ok y, Ok m, Ok d) ->
+                  if y >= 1970 and m >= 1 and m <= 12 and d >= 1 and d <= 31 then
+                    days = daysSinceEpoch y m d;
+                    O.Some (days * 86400 + (if endOfDay then 86399 else 0))
+                  else O.None
+              | _ -> O.None)
+          | _ -> O.None)
+      | _ -> O.None)
+  | _ -> O.None.
+
+# Howard Hinnant's civil-from-days inverse (exact for Gregorian calendar >= 1970).
+daysSinceEpoch : Int -> Int -> Int -> Int .
+daysSinceEpoch y m d =
+  y1 = if m <= 2 then y - 1 else y;
+  era = y1 / 400;
+  yoe = y1 - era * 400;
+  mAdj = if m > 2 then m - 3 else m + 9;
+  doy = (153 * mAdj + 2) / 5 + d - 1;
+  doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+  era * 146097 + doe - 719468.
+
+# ---- query parser ------------------------------------------------------------
+
+normalizeMimeFilter : String -> String .
+normalizeMimeFilter raw =
+  v = S.toLower raw;
+  if v == "png" or v == "image/png" then "image/png"
+  else if v == "jpg" or v == "jpeg" or v == "image/jpeg" then "image/jpeg"
+  else if v == "webp" or v == "image/webp" then "image/webp"
+  else v.
+
+parseIntBound : String -> (O.Option Int, O.Option Int) .
+parseIntBound raw =
+  if S.startsWith ">=" raw then (case S.toInt (S.dropLeft 2 raw) of Ok n -> (O.Some n, O.None) | Err _ -> (O.None, O.None))
+  else if S.startsWith "<=" raw then (case S.toInt (S.dropLeft 2 raw) of Ok n -> (O.None, O.Some n) | Err _ -> (O.None, O.None))
+  else if S.startsWith ">" raw then (case S.toInt (S.dropLeft 1 raw) of Ok n -> (O.Some (n + 1), O.None) | Err _ -> (O.None, O.None))
+  else if S.startsWith "<" raw then (case S.toInt (S.dropLeft 1 raw) of Ok n -> (O.None, O.Some (n - 1)) | Err _ -> (O.None, O.None))
+  else (case S.toInt raw of Ok n -> (O.Some n, O.Some n) | Err _ -> (O.None, O.None)).
+
+applyToken : Query -> String -> Query .
+applyToken q raw =
+  tok = S.trim raw;
+  low = S.toLower tok;
+  if strlen tok == 0 then q
+  else if S.startsWith "-tag:" low then
+    v = S.dropLeft 5 low;
+    if strlen v > 0 then { q | excludeTags = v :: q.excludeTags } else q
+  else if S.startsWith "tag:" low then
+    v = S.dropLeft 4 low;
+    if strlen v > 0 then { q | tags = v :: q.tags } else q
+  else if S.startsWith "user:" low then
+    v0 = S.dropLeft 5 low;
+    v = if S.startsWith "@" v0 then S.dropLeft 1 v0 else v0;
+    if strlen v > 0 then { q | user = O.Some v } else q
+  else if S.startsWith "type:" low then
+    v = S.dropLeft 5 low;
+    if strlen v > 0 then { q | mimeType = O.Some (normalizeMimeFilter v) } else q
+  else if S.startsWith "width:" low then
+    (lo, hi) = parseIntBound (S.dropLeft 6 low);
+    { q | minWidth = (case lo of O.Some _ -> lo | O.None -> q.minWidth),
+          maxWidth = (case hi of O.Some _ -> hi | O.None -> q.maxWidth) }
+  else if S.startsWith "height:" low then
+    (lo, hi) = parseIntBound (S.dropLeft 7 low);
+    { q | minHeight = (case lo of O.Some _ -> lo | O.None -> q.minHeight),
+          maxHeight = (case hi of O.Some _ -> hi | O.None -> q.maxHeight) }
+  else if S.startsWith "after:" low then
+    { q | afterTs = parseIsoDate (S.dropLeft 6 low) False }
+  else if S.startsWith "before:" low then
+    { q | beforeTs = parseIsoDate (S.dropLeft 7 low) True }
+  else if S.startsWith "album:" low then
+    v = S.dropLeft 6 tok;
+    if strlen v > 0 then { q | albumId = O.Some v } else q
+  else if S.startsWith "orientation:" low then
+    v = S.dropLeft 12 low;
+    if v == "landscape" or v == "portrait" or v == "square" then { q | orientation = O.Some v } else q
+  else if low == "has:transparency" or low == "has:alpha" then
+    { q | requireAlpha = True }
+  else
+    { q | terms = low :: q.terms }.
+
+parseQuery : String -> Query .
+parseQuery raw =
+  q = L.fold applyToken emptyQuery (tokenize raw);
+  { q | terms = L.reverse q.terms, tags = L.reverse q.tags, excludeTags = L.reverse q.excludeTags }.
+
+# ---- evaluation --------------------------------------------------------------
+
+hasTag : List String -> String -> Bool .
+hasTag tags want = L.any (fn t -> S.toLower t == want) tags.
+
+matchesOrientation : String -> Int -> Int -> Bool .
+matchesOrientation orient w h =
+  if orient == "landscape" then w > h
+  else if orient == "portrait" then h > w
+  else if orient == "square" then w == h
+  else True.
+
+matchesTerms : List String -> String -> Bool .
+matchesTerms terms haystack =
+  L.all (fn term -> S.contains term haystack) terms.
+
+imageMatches : Log.Catalogue -> Query -> Log.ImageEntry -> Bool .
+imageMatches cat q entry =
+  r = entry.latest;
+  handle = S.toLower (Log.rawHandleForPubkey cat r.pubkey);
+  tagsOk = L.all (hasTag r.tags) q.tags and not (L.any (hasTag r.tags) q.excludeTags);
+  userOk = case q.user of O.None -> True | O.Some u -> handle == u;
+  mimeOk = case q.mimeType of O.None -> True | O.Some m -> r.mime == m;
+  minWOk = case q.minWidth of O.None -> True | O.Some mw -> r.width >= mw;
+  maxWOk = case q.maxWidth of O.None -> True | O.Some mw -> r.width <= mw;
+  minHOk = case q.minHeight of O.None -> True | O.Some mh -> r.height >= mh;
+  maxHOk = case q.maxHeight of O.None -> True | O.Some mh -> r.height <= mh;
+  afterOk = case q.afterTs of O.None -> True | O.Some ts -> r.ts >= ts;
+  beforeOk = case q.beforeTs of O.None -> True | O.Some ts -> r.ts <= ts;
+  orientOk = case q.orientation of O.None -> True | O.Some o -> matchesOrientation o r.width r.height;
+  alphaOk = (not q.requireAlpha) or r.hasAlpha;
+  albumOk = case q.albumId of
+      O.None -> True
+    | O.Some aid -> (case Log.getAlbum cat aid of
+        O.Some alb -> alb.visibility == "public" and L.member entry.id alb.items
+      | O.None -> False);
+  haystack = S.toLower "{entry.id} {r.title} {r.description} {strJoin " " r.tags} {handle}";
+  r.visibility == "public" and tagsOk and userOk and mimeOk and minWOk and maxWOk and
+  minHOk and maxHOk and afterOk and beforeOk and orientOk and alphaOk and albumOk and
+  matchesTerms q.terms haystack.
+
+hasImageOnlyFilter : Query -> Bool .
+hasImageOnlyFilter q =
+  q.requireAlpha or
+  (case q.mimeType of O.Some _ -> True | O.None -> False) or
+  (case q.minWidth of O.Some _ -> True | O.None -> False) or
+  (case q.maxWidth of O.Some _ -> True | O.None -> False) or
+  (case q.minHeight of O.Some _ -> True | O.None -> False) or
+  (case q.maxHeight of O.Some _ -> True | O.None -> False) or
+  (case q.orientation of O.Some _ -> True | O.None -> False).
+
+albumMatches : Log.Catalogue -> Query -> Log.AlbumEntry -> Bool .
+albumMatches cat q alb =
+  if alb.visibility != "public" or hasImageOnlyFilter q then False
+  else
+    handle = S.toLower (Log.rawHandleForPubkey cat alb.pubkey);
+    tagsOk = L.all (hasTag alb.tags) q.tags and not (L.any (hasTag alb.tags) q.excludeTags);
+    userOk = case q.user of O.None -> True | O.Some u -> handle == u;
+    afterOk = case q.afterTs of O.None -> True | O.Some ts -> alb.ts >= ts;
+    beforeOk = case q.beforeTs of O.None -> True | O.Some ts -> alb.ts <= ts;
+    albumOk = case q.albumId of O.None -> True | O.Some aid -> alb.id == aid;
+    haystack = S.toLower "{alb.id} {alb.title} {alb.description} {strJoin " " alb.tags} {handle}";
+    tagsOk and userOk and afterOk and beforeOk and albumOk and matchesTerms q.terms haystack.
+
+searchCatalogue : Log.Catalogue -> String -> String -> String -> List Log.FeedItem .
+searchCatalogue cat rawQuery sort seed =
+  q = parseQuery rawQuery;
+  imgs = L.filterMap (fn e -> if imageMatches cat q e then O.Some (Log.FeedImage e) else O.None) (M.values cat.images);
+  albs = L.filterMap (fn a -> if albumMatches cat q a then O.Some (Log.FeedAlbum a) else O.None) (M.values cat.albums);
+  Log.sortFeed sort seed (L.append imgs albs).

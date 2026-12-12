@@ -4,12 +4,14 @@
 #   {"v":"ip/record/v1","payload":{...},"sig":"<128-hex>"}
 #
 # Because std/json renders objects with sorted keys, J.render payload is
-# deterministic canonical JSON. Signatures cover "ip/record/v1\n" + canonicalPayload.
-# Replaying the log deterministically rebuilds accounts, images (with revision
-# history), albums, tombstones, the mixed public gallery feed, and referenced hashes.
+# deterministic canonical JSON. Signatures cover "ip/record/v1\n" + canonicalPayload
+# (or "fpr-signkey/v1\nip/record/v1\n" + canonicalPayload for browser std/signkey).
+# Replaying the log deterministically rebuilds accounts, grants/trust tiers,
+# images (with revision history), albums, tombstones, feeds, and referenced hashes.
 
 Crypto = use "crypto".
 Store = use "store".
+D = use "std/digest".
 F = use "std/file".
 J = use "std/json".
 P = use "std/path".
@@ -20,6 +22,10 @@ M = use "std/sortedmap".
 Ord = use "std/order".
 
 recordVersion = "ip/record/v1".
+signkeyPrefix = "fpr-signkey/v1\n".
+
+probationMaxImages = 20.
+probationMaxBytes = 104857600.
 
 # ---- domain types ------------------------------------------------------------
 
@@ -44,6 +50,7 @@ ImageRev = Record {
   ext : String,
   width : Int,
   height : Int,
+  hasAlpha : Bool,
   thumb : Variant,
   preview : O.Option Variant,
   full : Variant,
@@ -75,6 +82,14 @@ Account = Record {
   ts : Int
 }.
 
+GrantEntry = Record {
+  pubkey : String,
+  role : String,
+  grantedBy : String,
+  note : String,
+  ts : Int
+}.
+
 TombstoneEntry = Record {
   target : String,
   kind : String,
@@ -91,6 +106,7 @@ RecordKind = Type (
   | RecRevise ImageRev
   | RecPublishAlbum AlbumEntry
   | RecTombstone TombstoneEntry
+  | RecGrant GrantEntry
 ).
 
 SignedRecord = Record {
@@ -102,6 +118,7 @@ SignedRecord = Record {
 Catalogue = Record {
   accounts : M.SortedMap String Account,
   handles : M.SortedMap String String,
+  grants : M.SortedMap String GrantEntry,
   images : M.SortedMap String ImageEntry,
   albums : M.SortedMap String AlbumEntry,
   tombstones : M.SortedMap String TombstoneEntry,
@@ -112,13 +129,14 @@ emptyCatalogue : Catalogue .
 emptyCatalogue = {
   accounts = M.empty S.compare,
   handles = M.empty S.compare,
+  grants = M.empty S.compare,
   images = M.empty S.compare,
   albums = M.empty S.compare,
   tombstones = M.empty S.compare,
   recordCount = 0
 }.
 
-# ---- validation helpers ------------------------------------------------------
+# ---- validation & trust-tier helpers -----------------------------------------
 
 validId : String -> Bool .
 validId s =
@@ -133,7 +151,7 @@ isIdChar c =
 validHandle : String -> Bool .
 validHandle s =
   n = strlen s;
-  n >= 1 and n <= 32 and S.allChars isHandleChar s.
+  n >= 3 and n <= 24 and S.allChars isHandleChar s.
 
 isHandleChar : Int -> Bool .
 isHandleChar c =
@@ -141,6 +159,9 @@ isHandleChar c =
 
 validVisibility : String -> Bool .
 validVisibility v = v == "public" or v == "unlisted".
+
+validGrantRole : String -> Bool .
+validGrantRole r = r == "trusted" or r == "probation" or r == "revoked".
 
 extForMime : String -> String .
 extForMime mime =
@@ -151,6 +172,67 @@ extForMime mime =
 
 logPath : String -> String .
 logPath root = P.join root "control.log".
+
+# Trust tiers:
+#   "operator"  -- in operators allowlist (or open dev mode when operators == Nil)
+#   "trusted"   -- promoted via signed RecGrant role="trusted"
+#   "probation" -- registered handle without trusted grant (unlisted-only + quota)
+#   "revoked"   -- explicitly revoked via RecGrant role="revoked"
+#   "anonymous" -- unregistered key
+trustTier : List String -> Catalogue -> String -> String .
+trustTier operators cat pub =
+  if strlen pub != 64 then "anonymous"
+  else if operators == Nil or L.member pub operators then "operator"
+  else case M.get pub cat.grants of
+    O.Some g ->
+      if g.role == "trusted" then "trusted"
+      else if g.role == "revoked" then "revoked"
+      else if M.member pub cat.accounts then "probation"
+      else "anonymous"
+  | O.None ->
+      if M.member pub cat.accounts then "probation"
+      else "anonymous".
+
+canUploadKey : List String -> Catalogue -> String -> Bool .
+canUploadKey operators cat pub =
+  tier = trustTier operators cat pub;
+  tier == "operator" or tier == "trusted" or tier == "probation".
+
+probationUsage : Catalogue -> String -> (Int, Int) .
+probationUsage cat pub =
+  L.fold (fn acc entry -> case acc of (cnt, bytes) ->
+    if entry.latest.pubkey == pub then
+      pvBytes = case entry.latest.preview of O.Some pv -> pv.bytes | O.None -> 0;
+      (cnt + 1, bytes + entry.latest.full.bytes + entry.latest.thumb.bytes + pvBytes)
+    else (cnt, bytes)) (0, 0) (M.values cat.images).
+
+# Proof-of-work check for open registration: leading zero bits of hex SHA-256.
+registerPowHash : String -> String -> String -> String -> String .
+registerPowHash handle pubkey nonce pow =
+  D.sha256 "ip/register/v1\n{handle}\n{pubkey}\n{nonce}\n{pow}".
+
+hexNibble : Int -> Int .
+hexNibble c =
+  if c >= 48 and c <= 57 then c - 48
+  else if c >= 97 and c <= 102 then c - 87
+  else if c >= 65 and c <= 70 then c - 55
+  else 16.
+
+leadingZeroBitsHex : String -> Int .
+leadingZeroBitsHex h = leadingZeroGo h 0 (strlen h) 0.
+
+leadingZeroGo : String -> (i : Int | measure (n - i)) -> (n : Int) -> Int -> Int .
+leadingZeroGo h i n acc | i >= n = acc.
+leadingZeroGo h i n acc =
+  v = hexNibble (charAt h i);
+  if v == 0 then leadingZeroGo h (i + 1) n (acc + 4)
+  else if v == 1 then acc + 3
+  else if v <= 3 then acc + 2
+  else if v <= 7 then acc + 1
+  else acc.
+
+validPow : Int -> String -> Bool .
+validPow bits hexHash = leadingZeroBitsHex hexHash >= bits.
 
 # ---- JSON encoding (canonical) -----------------------------------------------
 
@@ -174,6 +256,7 @@ payloadToJson rec = case rec of
       ("description", J.Text img.description),
       ("ext", J.Text img.ext),
       ("full", variantToJson img.full),
+      ("has_alpha", J.Boolean img.hasAlpha),
       ("height", J.Integer img.height),
       ("id", J.Text img.id),
       ("kind", J.Text "Publish"),
@@ -191,6 +274,7 @@ payloadToJson rec = case rec of
       ("description", J.Text img.description),
       ("ext", J.Text img.ext),
       ("full", variantToJson img.full),
+      ("has_alpha", J.Boolean img.hasAlpha),
       ("height", J.Integer img.height),
       ("id", J.Text img.id),
       ("kind", J.Text "Revise"),
@@ -222,18 +306,27 @@ payloadToJson rec = case rec of
       ("reason", J.Text t.reason),
       ("target", J.Text t.target),
       ("target_kind", J.Text t.kind),
-      ("ts", J.Integer t.ts)].
+      ("ts", J.Integer t.ts)]
+  | RecGrant g -> J.object [
+      ("granted_by", J.Text g.grantedBy),
+      ("kind", J.Text "Grant"),
+      ("note", J.Text g.note),
+      ("pubkey", J.Text g.pubkey),
+      ("role", J.Text g.role),
+      ("ts", J.Integer g.ts)].
 
 signingMessage : RecordKind -> String .
 signingMessage rec = "{recordVersion}\n{J.render (payloadToJson rec)}".
 
+# The Ed25519 key that signs this record (for Grant, it is grantedBy; for all others, pubkey).
 pubkeyOf : RecordKind -> String .
 pubkeyOf rec = case rec of
     RecRegister a -> a.pubkey
   | RecPublish img -> img.pubkey
   | RecRevise img -> img.pubkey
   | RecPublishAlbum alb -> alb.pubkey
-  | RecTombstone t -> t.pubkey.
+  | RecTombstone t -> t.pubkey
+  | RecGrant g -> g.grantedBy.
 
 signRecord : String -> RecordKind -> Result SignedRecord String .
 signRecord seedHex rec =
@@ -244,8 +337,6 @@ signRecord seedHex rec =
       else case Crypto.signHex seedHex (signingMessage rec) of
         Err why -> Err why
       | Ok sigHex -> Ok { v = recordVersion, payload = rec, sig = sigHex }.
-
-signkeyPrefix = "fpr-signkey/v1\n".
 
 verifyRecord : SignedRecord -> Result Unit String .
 verifyRecord sr =
@@ -291,6 +382,7 @@ imageRevFromJson isRevise v =
   w = J.intOr 0 "width" v;
   h = J.intOr 0 "height" v;
   ts = J.intOr (0 - 1) "ts" v;
+  alpha = J.boolOr False "has_alpha" v;
   if not (validId id) then Err "invalid image id: {id}"
   else if strlen pub == 0 or strlen mime == 0 or ts < 0 or w <= 0 or h <= 0 then Err "image record missing required fields"
   else if not (validVisibility vis) then Err "invalid visibility: {vis}"
@@ -306,7 +398,7 @@ imageRevFromJson isRevise v =
               tags = J.stringListField "tags" v,
               visibility = vis, mime = mime,
               ext = J.stringOr (extForMime mime) "ext" v,
-              width = w, height = h,
+              width = w, height = h, hasAlpha = alpha,
               thumb = thumb, preview = optPv, full = full, ts = ts }
         | (Err why, _) -> Err "thumb: {why}"
         | (_, Err why) -> Err "full: {why}")
@@ -343,6 +435,11 @@ payloadFromJson v =
           else if tk != "image" and tk != "album" then Err "invalid tombstone target_kind: {tk}"
           else Ok (RecTombstone { target = target, kind = tk, pubkey = pub, reason = J.stringOr "" "reason" v, ts = ts })
       | _ -> Err "Tombstone missing required fields")
+  | O.Some "Grant" -> (case (J.stringField "pubkey" v, J.stringField "role" v, J.stringField "granted_by" v, J.intField "ts" v) of
+        (O.Some pub, O.Some role, O.Some by, O.Some ts) ->
+          if not (validGrantRole role) then Err "invalid grant role: {role}"
+          else Ok (RecGrant { pubkey = pub, role = role, grantedBy = by, note = J.stringOr "" "note" v, ts = ts })
+      | _ -> Err "Grant missing required fields")
   | O.Some other -> Err "unknown record kind: {other}".
 
 decodeSignedRecord : String -> Result SignedRecord String .
@@ -356,6 +453,27 @@ decodeSignedRecord line =
       | _ -> Err "signed record missing v, payload, or sig").
 
 # ---- applying records to Catalogue -------------------------------------------
+
+checkPublishTrust : List String -> Catalogue -> String -> String -> Int -> Result Unit String .
+checkPublishTrust operators cat pub vis addedBytes =
+  tier = trustTier operators cat pub;
+  if tier == "operator" or tier == "trusted" then Ok Unit
+  else if tier == "probation" then
+    if vis != "unlisted" then Err "probation accounts may only publish unlisted images until granted trusted status"
+    else
+      (cnt, usedBytes) = probationUsage cat pub;
+      if cnt + 1 > probationMaxImages then Err "probation quota exceeded (max {probationMaxImages} images)"
+      else if usedBytes + addedBytes > probationMaxBytes then Err "probation storage quota exceeded (max 100 MiB)"
+      else Ok Unit
+  else if tier == "revoked" then Err "account upload privileges have been revoked"
+  else Err "key must be registered or allowlisted before publishing".
+
+publicAlbumHasUnlisted : Catalogue -> AlbumEntry -> Bool .
+publicAlbumHasUnlisted cat alb =
+  alb.visibility == "public" and
+  L.any (fn imgId -> case M.get imgId cat.images of
+      O.Some e -> e.latest.visibility != "public"
+    | O.None -> False) alb.items.
 
 applyRecord : List String -> Catalogue -> SignedRecord -> Result Catalogue String .
 applyRecord operators cat sr =
@@ -372,12 +490,21 @@ applyRecord operators cat sr =
                 accounts = M.insert acc.pubkey acc cat.accounts,
                 handles = M.insert acc.handle acc.pubkey cat.handles,
                 recordCount = cat.recordCount + 1 })
+      | RecGrant g ->
+          if operators != Nil and not (L.member g.grantedBy operators) then
+            Err "only operators may issue Grant records"
+          else
+            Ok { cat | grants = M.insert g.pubkey g cat.grants, recordCount = cat.recordCount + 1 }
       | RecPublish img ->
           if M.member img.id cat.images or M.member img.id cat.tombstones then
             Err "image id {img.id} already exists"
           else
-            entry = { id = img.id, latest = img, revisions = [img] };
-            Ok { cat | images = M.insert img.id entry cat.images, recordCount = cat.recordCount + 1 }
+            pvBytes = case img.preview of O.Some pv -> pv.bytes | O.None -> 0;
+            (case checkPublishTrust operators cat img.pubkey img.visibility (img.full.bytes + img.thumb.bytes + pvBytes) of
+              Err why -> Err why
+            | Ok _ ->
+                entry = { id = img.id, latest = img, revisions = [img] };
+                Ok { cat | images = M.insert img.id entry cat.images, recordCount = cat.recordCount + 1 })
       | RecRevise img ->
           if M.member img.id cat.tombstones then Err "image {img.id} is tombstoned"
           else (case M.get img.id cat.images of
@@ -392,13 +519,16 @@ applyRecord operators cat sr =
                 Ok { cat | images = M.insert img.id entry cat.images, recordCount = cat.recordCount + 1 })
       | RecPublishAlbum alb ->
           if M.member alb.id cat.tombstones then Err "album {alb.id} is tombstoned"
-          else (case M.get alb.id cat.albums of
-            O.Some existing ->
-              if existing.pubkey != alb.pubkey and not (L.member alb.pubkey operators) then
-                Err "pubkey not authorized to update album {alb.id}"
-              else Ok { cat | albums = M.insert alb.id alb cat.albums, recordCount = cat.recordCount + 1 }
-          | O.None ->
-              Ok { cat | albums = M.insert alb.id alb cat.albums, recordCount = cat.recordCount + 1 })
+          else if publicAlbumHasUnlisted cat alb then Err "public album cannot reference unlisted images"
+          else (case checkPublishTrust operators cat alb.pubkey alb.visibility 0 of
+            Err why -> Err why
+          | Ok _ -> (case M.get alb.id cat.albums of
+              O.Some existing ->
+                if existing.pubkey != alb.pubkey and not (L.member alb.pubkey operators) then
+                  Err "pubkey not authorized to update album {alb.id}"
+                else Ok { cat | albums = M.insert alb.id alb cat.albums, recordCount = cat.recordCount + 1 }
+            | O.None ->
+                Ok { cat | albums = M.insert alb.id alb cat.albums, recordCount = cat.recordCount + 1 }))
       | RecTombstone t ->
           allowed =
             L.member t.pubkey operators or
@@ -452,7 +582,7 @@ appendRecord operators root sr =
               Err why -> Err "append control log: {why}"
             | Ok _ -> Ok cat2)).
 
-# ---- queries & derived views -------------------------------------------------
+# ---- queries, sorting & derived views ----------------------------------------
 
 isTombstoned : Catalogue -> String -> Bool .
 isTombstoned cat id = M.member id cat.tombstones.
@@ -475,8 +605,12 @@ handleForPubkey cat pub =
     O.Some acc -> "@{acc.handle}"
   | O.None -> S.left 10 pub.
 
-# IDs of images that belong to at least one live public album (hidden from top-level feed
-# so each upload batch appears once as an album card).
+rawHandleForPubkey : Catalogue -> String -> String .
+rawHandleForPubkey cat pub =
+  case M.get pub cat.accounts of
+    O.Some acc -> acc.handle
+  | O.None -> "".
+
 albumMemberIds : Catalogue -> M.SortedMap String Bool .
 albumMemberIds cat =
   albs = M.values cat.albums;
@@ -494,17 +628,31 @@ feedId item = case item of
     FeedImage e -> e.id
   | FeedAlbum a -> a.id.
 
-compareFeed : Bool -> FeedItem -> FeedItem -> Ord.Ordering .
-compareFeed oldest a b =
-  ta = feedTs a;
-  tb = feedTs b;
-  cmp = if oldest then Ord.int ta tb else Ord.int tb ta;
-  case cmp of
-    Ord.Equal -> S.compare (feedId a) (feedId b)
-  | other -> other.
+feedArea : FeedItem -> Int .
+feedArea item = case item of
+    FeedImage e -> e.latest.width * e.latest.height
+  | FeedAlbum a -> L.length a.items * 1000000.
 
-publicFeed : Catalogue -> Bool -> List FeedItem .
-publicFeed cat oldest =
+compareFeed : String -> String -> FeedItem -> FeedItem -> Ord.Ordering .
+compareFeed sort seed a b =
+  if sort == "random" then
+    ha = D.sha256 "{seed}:{feedId a}";
+    hb = D.sha256 "{seed}:{feedId b}";
+    S.compare ha hb
+  else if sort == "largest" then
+    cmp = Ord.int (feedArea b) (feedArea a);
+    (case cmp of Ord.Equal -> S.compare (feedId a) (feedId b) | other -> other)
+  else
+    ta = feedTs a;
+    tb = feedTs b;
+    cmp = if sort == "oldest" then Ord.int ta tb else Ord.int tb ta;
+    (case cmp of Ord.Equal -> S.compare (feedId a) (feedId b) | other -> other).
+
+sortFeed : String -> String -> List FeedItem -> List FeedItem .
+sortFeed sort seed items = L.sortWith (compareFeed sort seed) items.
+
+publicFeedSorted : Catalogue -> String -> String -> List FeedItem .
+publicFeedSorted cat sort seed =
   members = albumMemberIds cat;
   imgs = L.filterMap (fn e ->
     if e.latest.visibility == "public" and not (M.member e.id members) then O.Some (FeedImage e)
@@ -512,10 +660,13 @@ publicFeed cat oldest =
   albs = L.filterMap (fn a ->
     if a.visibility == "public" then O.Some (FeedAlbum a)
     else O.None) (M.values cat.albums);
-  L.sortWith (compareFeed oldest) (L.append imgs albs).
+  sortFeed sort seed (L.append imgs albs).
 
-tagFeed : Catalogue -> String -> Bool -> List FeedItem .
-tagFeed cat tag oldest =
+publicFeed : Catalogue -> Bool -> List FeedItem .
+publicFeed cat oldest = publicFeedSorted cat (if oldest then "oldest" else "latest") "0".
+
+tagFeedSorted : Catalogue -> String -> String -> String -> List FeedItem .
+tagFeedSorted cat tag sort seed =
   want = S.toLower tag;
   imgs = L.filterMap (fn e ->
     if e.latest.visibility == "public" and L.any (fn t -> S.toLower t == want) e.latest.tags then O.Some (FeedImage e)
@@ -523,10 +674,13 @@ tagFeed cat tag oldest =
   albs = L.filterMap (fn a ->
     if a.visibility == "public" and L.any (fn t -> S.toLower t == want) a.tags then O.Some (FeedAlbum a)
     else O.None) (M.values cat.albums);
-  L.sortWith (compareFeed oldest) (L.append imgs albs).
+  sortFeed sort seed (L.append imgs albs).
 
-handleFeed : Catalogue -> String -> Bool -> O.Option (List FeedItem) .
-handleFeed cat handle oldest =
+tagFeed : Catalogue -> String -> Bool -> List FeedItem .
+tagFeed cat tag oldest = tagFeedSorted cat tag (if oldest then "oldest" else "latest") "0".
+
+handleFeedSorted : Catalogue -> String -> String -> String -> O.Option (List FeedItem) .
+handleFeedSorted cat handle sort seed =
   case M.get handle cat.handles of
     O.None -> O.None
   | O.Some pub ->
@@ -536,7 +690,46 @@ handleFeed cat handle oldest =
       albs = L.filterMap (fn a ->
         if a.visibility == "public" and a.pubkey == pub then O.Some (FeedAlbum a)
         else O.None) (M.values cat.albums);
-      O.Some (L.sortWith (compareFeed oldest) (L.append imgs albs)).
+      O.Some (sortFeed sort seed (L.append imgs albs)).
+
+handleFeed : Catalogue -> String -> Bool -> O.Option (List FeedItem) .
+handleFeed cat handle oldest = handleFeedSorted cat handle (if oldest then "oldest" else "latest") "0".
+
+# Compact public catalogue JSON for client-side search / external tools.
+catalogueJson : Catalogue -> J.Value .
+catalogueJson cat =
+  pubImgs = L.filterMap (fn e ->
+    if e.latest.visibility != "public" then O.None
+    else
+      r = e.latest;
+      O.Some (J.object [
+        ("description", J.Text r.description),
+        ("ext", J.Text r.ext),
+        ("has_alpha", J.Boolean r.hasAlpha),
+        ("height", J.Integer r.height),
+        ("id", J.Text e.id),
+        ("mime", J.Text r.mime),
+        ("tags", J.strings r.tags),
+        ("thumb", J.Text r.thumb.hash),
+        ("title", J.Text r.title),
+        ("ts", J.Integer r.ts),
+        ("user", J.Text (rawHandleForPubkey cat r.pubkey)),
+        ("width", J.Integer r.width)])) (M.values cat.images);
+  pubAlbs = L.filterMap (fn a ->
+    if a.visibility != "public" then O.None
+    else O.Some (J.object [
+      ("cover", J.Text a.cover),
+      ("description", J.Text a.description),
+      ("id", J.Text a.id),
+      ("items", J.strings a.items),
+      ("tags", J.strings a.tags),
+      ("title", J.Text a.title),
+      ("ts", J.Integer a.ts),
+      ("user", J.Text (rawHandleForPubkey cat a.pubkey))])) (M.values cat.albums);
+  J.object [
+    ("albums", J.Sequence pubAlbs),
+    ("images", J.Sequence pubImgs),
+    ("records", J.Integer cat.recordCount)].
 
 # All blob hashes referenced by live (non-tombstoned) images and their revisions.
 referencedHashes : Catalogue -> List String .

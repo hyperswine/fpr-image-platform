@@ -6,10 +6,12 @@ profile extbase.
 #   ip put           [--root=data] [--expect=HASH] FILE...
 #   ip verify        [--root=data] [--keys=keys.txt]
 #   ip register      [--root=data] --key=FILE --handle=HANDLE [--bio=TEXT]
+#   ip grant         [--root=data] --key=FILE --pubkey=HEX --role=trusted|probation|revoked [--note=TEXT]
 #   ip publish       [--root=data] --key=FILE [--id=ID] [--title=TITLE] [--desc=TEXT]
 #                    [--tags=a,b] [--visibility=public|unlisted] [--thumb=FILE] [--preview=FILE] FILE
 #   ip publish-album [--root=data] --key=FILE [--id=ID] [--title=TITLE] [--desc=TEXT]
 #                    [--tags=a,b] [--visibility=public|unlisted] [--cover=ID] IMAGE_ID...
+#   ip search        [--root=data] [--sort=latest|oldest|largest|random] [--seed=SEED] QUERY...
 #   ip tombstone     [--root=data] --key=FILE [--kind=image|album] [--reason=TEXT] ID
 #   ip sweep         [--root=data] [--keys=keys.txt] [--dry-run]
 
@@ -17,6 +19,7 @@ App = use "app".
 Store = use "store".
 Img = use "image_header".
 Log = use "log".
+Search = use "search".
 Crypto = use "crypto".
 PR = use "std/program".
 F = use "std/file".
@@ -34,10 +37,12 @@ usage = strJoin "\n" [
   "       ip put           [--root=data] [--expect=HASH] FILE...",
   "       ip verify        [--root=data] [--keys=keys.txt]",
   "       ip register      [--root=data] --key=FILE --handle=HANDLE [--bio=TEXT]",
+  "       ip grant         [--root=data] --key=FILE --pubkey=HEX --role=trusted|probation|revoked [--note=TEXT]",
   "       ip publish       [--root=data] --key=FILE [--id=ID] [--title=TITLE] [--desc=TEXT]",
   "                        [--tags=a,b] [--visibility=public|unlisted] [--thumb=FILE] [--preview=FILE] FILE",
   "       ip publish-album [--root=data] --key=FILE [--id=ID] [--title=TITLE] [--desc=TEXT]",
   "                        [--tags=a,b] [--visibility=public|unlisted] [--cover=ID] IMAGE_ID...",
+  "       ip search        [--root=data] [--sort=latest|oldest|largest|random] [--seed=SEED] QUERY...",
   "       ip tombstone     [--root=data] --key=FILE [--kind=image|album] [--reason=TEXT] ID",
   "       ip sweep         [--root=data] [--keys=keys.txt] [--dry-run]"].
 
@@ -54,8 +59,10 @@ dispatch command opts operands =
     else if command == "put" then ["root", "expect"]
     else if command == "verify" then ["root", "keys"]
     else if command == "register" then ["root", "key", "handle", "bio"]
+    else if command == "grant" then ["root", "key", "pubkey", "role", "note"]
     else if command == "publish" then ["root", "key", "id", "title", "desc", "tags", "visibility", "thumb", "preview"]
     else if command == "publish-album" then ["root", "key", "id", "title", "desc", "tags", "visibility", "cover"]
+    else if command == "search" then ["root", "sort", "seed"]
     else if command == "tombstone" then ["root", "key", "kind", "reason"]
     else if command == "sweep" then ["root", "keys", "dry-run"]
     else Nil;
@@ -67,8 +74,10 @@ dispatch command opts operands =
       else if command == "put" then putCommand opts operands
       else if command == "verify" then verifyCommand opts operands
       else if command == "register" then registerCommand opts operands
+      else if command == "grant" then grantCommand opts operands
       else if command == "publish" then publishCommand opts operands
       else if command == "publish-album" then publishAlbumCommand opts operands
+      else if command == "search" then searchCommand opts operands
       else if command == "tombstone" then tombstoneCommand opts operands
       else if command == "sweep" then sweepCommand opts operands
       else PR.fail 2 usage.
@@ -231,9 +240,33 @@ registerCommand opts operands =
               Err why -> PR.fail 1 "ip register: {why}"
             | Ok _ -> print "registered @{handle} ({pubHex})")).
 
+# ---- ip grant ----------------------------------------------------------------
+
+grantCommand : List (String, String) -> List String -> Unit .
+grantCommand opts operands =
+  if operands != Nil then PR.fail 2 "ip grant takes no operands\n{usage}"
+  else if not (hasOpt "key" opts) or not (hasOpt "pubkey" opts) or not (hasOpt "role" opts) then
+    PR.fail 2 "ip grant requires --key=FILE, --pubkey=HEX, and --role=trusted|probation|revoked\n{usage}"
+  else
+    root = optVal "root" "data" opts;
+    targetPub = S.toLower (optVal "pubkey" "" opts);
+    role = S.toLower (optVal "role" "" opts);
+    note = optVal "note" "" opts;
+    if not (Log.validGrantRole role) then PR.fail 2 "ip grant: --role must be trusted, probation, or revoked"
+    else case readSeedHex (optVal "key" "" opts) of
+      Err why -> PR.fail 1 "ip grant: {why}"
+    | Ok seedHex -> (case Crypto.publicKeyHex seedHex of
+        Err why -> PR.fail 1 "ip grant: {why}"
+      | Ok opPub ->
+          rec = Log.RecGrant { pubkey = targetPub, role = role, grantedBy = opPub, note = note, ts = C.now Unit };
+          case Log.signRecord seedHex rec of
+            Err why -> PR.fail 1 "ip grant: {why}"
+          | Ok sr -> (case Log.appendRecord Nil root sr of
+              Err why -> PR.fail 1 "ip grant: {why}"
+            | Ok _ -> print "granted {role} to {targetPub}")).
+
 # ---- ip publish --------------------------------------------------------------
 
-# Load, validate, and store one image file, returning a Log.Variant.
 ingestImage : Store.Store -> String -> Result (Img.ImageInfo, Log.Variant) String .
 ingestImage st path =
   case F.readBytes path of
@@ -246,7 +279,6 @@ ingestImage st path =
           variant = { hash = h, width = info.width, height = info.height, bytes = info.bytes, mime = info.mime };
           Ok (info, variant))).
 
-# Optionally resize an image using macOS sips when --thumb/--preview isn't given and the image is larger than maxPx.
 maybeResizeWithSips : String -> String -> Int -> Result (O.Option String) String .
 maybeResizeWithSips tmpDir srcPath maxPx =
   outPath = P.join tmpDir "sips-{maxPx}-{Sys.timeUs Unit}.png";
@@ -299,6 +331,7 @@ publishCommand opts operands =
                     title = title, description = desc, tags = tags, visibility = vis,
                     mime = fullInfo.mime, ext = fullInfo.ext,
                     width = fullInfo.width, height = fullInfo.height,
+                    hasAlpha = fullInfo.hasAlpha,
                     thumb = thumbVar, preview = optPreview, full = fullVar,
                     ts = C.now Unit };
                   case Log.signRecord seedHex rec of
@@ -336,6 +369,23 @@ publishAlbumCommand opts operands =
           | Ok sr -> (case Log.appendRecord Nil root sr of
               Err why -> PR.fail 1 "ip publish-album: {why}"
             | Ok _ -> print "published album {id} ({L.length operands} images) /a/{id}")).
+
+# ---- ip search ---------------------------------------------------------------
+
+searchCommand : List (String, String) -> List String -> Unit .
+searchCommand opts operands =
+  root = optVal "root" "data" opts;
+  sort = optVal "sort" "latest" opts;
+  seed = optVal "seed" "0" opts;
+  q = strJoin " " operands;
+  case Log.loadCatalogue Nil root of
+    Err why -> PR.fail 1 "ip search: {why}"
+  | Ok cat ->
+      items = Search.searchCatalogue cat q sort seed;
+      _ = L.fold (fn _ item -> case item of
+          Log.FeedImage e -> _ = print "/i/{e.id}  {e.latest.width}x{e.latest.height}  {e.latest.title}"; Unit
+        | Log.FeedAlbum a -> _ = print "/a/{a.id}  album({L.length a.items})  {a.title}"; Unit) Unit items;
+      Unit.
 
 # ---- ip tombstone ------------------------------------------------------------
 

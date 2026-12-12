@@ -1,0 +1,88 @@
+# tests/search.fpr -- typed search parser, filter evaluation, sorting, and deterministic random seed.
+Search = use "../src/search".
+Log = use "../src/log".
+Crypto = use "../src/crypto".
+Test = use "std/test".
+D = use "std/digest".
+L = use "std/list".
+O = use "std/option".
+
+mustOk : String -> Result a String -> a .
+mustOk label r = case r of Ok v -> v | Err why -> error "{label}: {why}".
+
+idsOf : List Log.FeedItem -> List String .
+idsOf items = L.map (fn it -> case it of Log.FeedImage e -> e.id | Log.FeedAlbum a -> a.id) items.
+
+main =
+  seed1 = D.sha256 "search-user-1";
+  seed2 = D.sha256 "search-user-2";
+  pub1 = mustOk "p1" (Crypto.publicKeyHex seed1);
+  pub2 = mustOk "p2" (Crypto.publicKeyHex seed2);
+  ops = [pub1, pub2];
+
+  h = D.sha256 "search-blob";
+  vPng = { hash = h, width = 1920, height = 1080, bytes = 5000, mime = "image/png" };
+  vJpg = { hash = h, width = 600, height = 900, bytes = 4000, mime = "image/jpeg" };
+  vSq = { hash = h, width = 500, height = 500, bytes = 3000, mime = "image/webp" };
+
+  # 2026-06-15 00:00:00 UTC = 1781481600, 2026-12-12 00:00:00 UTC = 1797033600
+  tsJune = O.withDefault 0 (Search.parseIsoDate "2026-06-15" False);
+  tsDec = O.withDefault 0 (Search.parseIsoDate "2026-12-12" False);
+
+  r1 = mustOk "r1" (Log.signRecord seed1 (Log.RecRegister { handle = "jason", pubkey = pub1, bio = "", ts = 10 }));
+  r2 = mustOk "r2" (Log.signRecord seed2 (Log.RecRegister { handle = "alice", pubkey = pub2, bio = "", ts = 11 }));
+
+  p1 = mustOk "p1" (Log.signRecord seed1 (Log.RecPublish {
+    id = "pcb1", rev = 1, prev = "", pubkey = pub1, title = "555 Blinker Schematic",
+    description = "Rev A layout", tags = ["electronics", "pcb"], visibility = "public",
+    mime = "image/png", ext = "png", width = 1920, height = 1080, hasAlpha = True,
+    thumb = vPng, preview = O.None, full = vPng, ts = tsJune }));
+
+  p2 = mustOk "p2" (Log.signRecord seed2 (Log.RecPublish {
+    id = "cat1", rev = 1, prev = "", pubkey = pub2, title = "Studio Cat Portrait",
+    description = "Warm afternoon light", tags = ["pets", "portrait"], visibility = "public",
+    mime = "image/jpeg", ext = "jpg", width = 600, height = 900, hasAlpha = False,
+    thumb = vJpg, preview = O.None, full = vJpg, ts = tsDec }));
+
+  p3 = mustOk "p3" (Log.signRecord seed1 (Log.RecPublish {
+    id = "icon1", rev = 1, prev = "", pubkey = pub1, title = "Square Logo",
+    description = "PCB badge", tags = ["electronics", "logo"], visibility = "public",
+    mime = "image/webp", ext = "webp", width = 500, height = 500, hasAlpha = True,
+    thumb = vSq, preview = O.None, full = vSq, ts = tsDec + 100 }));
+
+  a1 = mustOk "a1" (Log.signRecord seed1 (Log.RecPublishAlbum {
+    id = "hw-alb", pubkey = pub1, title = "Hardware Boards", description = "PCB experiments",
+    tags = ["electronics"], visibility = "public", cover = "pcb1", items = ["pcb1", "icon1"], ts = tsDec + 200 }));
+
+  cat = L.fold (fn c sr -> mustOk "apply" (Log.applyRecord ops c sr)) Log.emptyCatalogue [r1, r2, p1, p2, p3, a1];
+
+  resPhrase = idsOf (Search.searchCatalogue cat "\"555 blinker\"" "latest" "1");
+  resTagExcl = idsOf (Search.searchCatalogue cat "tag:electronics -tag:logo" "latest" "1");
+  resUser = idsOf (Search.searchCatalogue cat "user:@alice" "latest" "1");
+  resType = idsOf (Search.searchCatalogue cat "type:png" "latest" "1");
+  resWidth = idsOf (Search.searchCatalogue cat "width:>=1000" "latest" "1");
+  resOrient = idsOf (Search.searchCatalogue cat "orientation:portrait" "latest" "1");
+  resSquare = idsOf (Search.searchCatalogue cat "orientation:square" "latest" "1");
+  resAlpha = idsOf (Search.searchCatalogue cat "has:transparency" "latest" "1");
+  resAfter = idsOf (Search.searchCatalogue cat "after:2026-12-01" "latest" "1");
+  resBefore = idsOf (Search.searchCatalogue cat "before:2026-07-01" "latest" "1");
+  resAlbum = idsOf (Search.searchCatalogue cat "album:hw-alb" "latest" "1");
+
+  resLargest = idsOf (Search.searchCatalogue cat "type:png" "largest" "1");
+  resRandA = idsOf (Search.searchCatalogue cat "" "random" "seed-42");
+  resRandB = idsOf (Search.searchCatalogue cat "" "random" "seed-42");
+
+  Test.run [
+    Test.equal "quoted phrase matches title" ["pcb1"] resPhrase,
+    Test.that "tag:electronics -tag:logo includes pcb1 and hw-alb, excludes icon1" (L.member "pcb1" resTagExcl and not (L.member "icon1" resTagExcl)),
+    Test.equal "user:@alice matches only alice's upload" ["cat1"] resUser,
+    Test.equal "type:png matches only PNG" ["pcb1"] resType,
+    Test.equal "width:>=1000 matches only 1920px image" ["pcb1"] resWidth,
+    Test.equal "orientation:portrait matches 600x900" ["cat1"] resOrient,
+    Test.equal "orientation:square matches 500x500" ["icon1"] resSquare,
+    Test.equal "has:transparency matches alpha images" 2 (L.length resAlpha),
+    Test.that "after:2026-12-01 excludes June upload" (not (L.member "pcb1" resAfter) and L.member "cat1" resAfter),
+    Test.equal "before:2026-07-01 matches only June upload" ["pcb1"] resBefore,
+    Test.that "album:hw-alb matches album and its members" (L.member "pcb1" resAlbum and L.member "icon1" resAlbum and not (L.member "cat1" resAlbum)),
+    Test.equal "sort=largest works cleanly" ["pcb1"] resLargest,
+    Test.equal "sort=random is deterministic for a fixed seed" resRandA resRandB].

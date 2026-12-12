@@ -1,15 +1,8 @@
-# uploader.fpr -- browser paste / drag-and-drop / file-picker image uploader capability.
+# uploader.fpr -- browser paste / drag-and-drop / multi-file picker image uploader capability.
 #
 # Modeled on std/signkey.fpr using std/javascript (zero raw JS).
-# On paste, drop, or file-input selection:
-#   1. Decodes via createImageBitmap (applies EXIF orientation) and re-encodes via
-#      HTMLCanvasElement (stripping EXIF/GPS metadata).
-#   2. Produces full, thumb (<= 480 px), and optional preview (<= 1600 px if > 480 px)
-#      without upscaling or cropping.
-#   3. Hashes each blob with WebCrypto SHA-256.
-#   4. Runs POST /upload/begin -> PUT /upload/<session>/<hash> for missing blobs.
-#   5. Sends the verified variant manifest back to the std/live session via live:send
-#      so the session can ask std/signkey to sign the Publish record and commit it.
+# Supports single-image upload (publishes 1 Image -> /i/<id>) and multi-image
+# batch upload (publishes N Images + 1 Album -> /a/<album-id>).
 
 JS = use "std/javascript".
 G = use "std/view".
@@ -42,6 +35,7 @@ fileInput : List G.Attr .
 fileInput = [
   G.Att "type" "file",
   G.Att "accept" "image/png,image/jpeg,image/webp",
+  G.Att "multiple" "",
   G.Att "data-upload-input" ""].
 
 # ---- JS AST generation -------------------------------------------------------
@@ -66,7 +60,6 @@ ret x = JS.Return x.
 aw x = JS.Await x.
 doM o x args = JS.Do (m o x args).
 bin op a b = JS.Binary op a b.
-throws why = JS.Throw (JS.New (n "Error") [t why]).
 
 jsTell u = JS.Define "tell" ["msg", "args"] [
   doM (n "document") "dispatchEvent" [JS.New (n "CustomEvent") [t "live:send",
@@ -127,28 +120,51 @@ jsMetaOf u = JS.Define "metaOf" ["v"] [
     ("bytes", f (n "v") "bytes"),
     ("mime", f (n "v") "mime")])].
 
-jsUploadFile u = JS.AsyncDefine "uploadFile" ["file"] [
+jsPrepareOne u = JS.AsyncDefine "prepareOne" ["file"] [
+  JS.Const "bmp" (aw (call (n "createImageBitmap") [n "file"])),
+  JS.Const "mime" (call (n "pickMime") [f (n "file") "type"]),
+  JS.Const "longEdge" (m (n "Math") "max" [f (n "bmp") "width", f (n "bmp") "height"]),
+  JS.Const "full" (aw (call (n "renderVariant") [n "bmp", n "longEdge", n "mime"])),
+  JS.Const "thumb" (aw (call (n "renderVariant") [n "bmp", JS.Number 480, n "mime"])),
+  JS.Let "preview" JS.Null,
+  JS.If (bin JS.Greater (n "longEdge") (JS.Number 480)) [
+    JS.Do (JS.AssignValue (n "preview") (aw (call (n "renderVariant") [n "bmp", JS.Number 1600, n "mime"])))] [],
+  JS.If (JS.OptionalField (n "bmp") "close") [doM (n "bmp") "close" []] [],
+  JS.Const "blobs" (JS.Array [n "full", n "thumb"]),
+  JS.If (n "preview") [doM (n "blobs") "push" [n "preview"]] [],
+  JS.Const "manifest" (JS.Object [
+    ("name", bin JS.Or (f (n "file") "name") (t "screenshot")),
+    ("mime", f (n "full") "mime"),
+    ("ext", call (n "extFor") [f (n "full") "mime"]),
+    ("has_alpha", bin JS.Equal (f (n "full") "mime") (t "image/png")),
+    ("width", f (n "full") "width"),
+    ("height", f (n "full") "height"),
+    ("full", call (n "metaOf") [n "full"]),
+    ("thumb", call (n "metaOf") [n "thumb"]),
+    ("preview", JS.Choose (n "preview") (call (n "metaOf") [n "preview"]) JS.Null)]),
+  ret (JS.Object [("blobs", n "blobs"), ("manifest", n "manifest")])].
+
+jsUploadFiles u = JS.AsyncDefine "uploadFiles" ["fileList"] [
   JS.If (n "busy") [JS.ReturnVoid] [],
   JS.If (JS.Unary JS.Not (n "pubkey")) [
     JS.Do (call (n "tell") [f (n "UPLOADER") "failed", JS.Array [t "Create or import an Ed25519 key first"]]),
     JS.ReturnVoid] [],
+  JS.Const "files" (m (call (f (n "Array") "from") [n "fileList"]) "filter" [fn1 "x" [ret (bin JS.And (n "x") (bin JS.And (f (n "x") "type") (m (f (n "x") "type") "startsWith" [t "image/"])))]]),
+  JS.If (bin JS.Equal (f (n "files") "length") (JS.Number 0)) [JS.ReturnVoid] [],
   JS.Do (JS.AssignValue (n "busy") (JS.Boolean True)),
   JS.Try [
-    JS.Do (call (n "tell") [f (n "UPLOADER") "progress", JS.Array [t "Stripping metadata & preparing variants…"]]),
-    JS.Const "bmp" (aw (call (n "createImageBitmap") [n "file"])),
-    JS.Const "mime" (call (n "pickMime") [f (n "file") "type"]),
-    JS.Const "longEdge" (m (n "Math") "max" [f (n "bmp") "width", f (n "bmp") "height"]),
-    JS.Const "full" (aw (call (n "renderVariant") [n "bmp", n "longEdge", n "mime"])),
-    JS.Const "thumb" (aw (call (n "renderVariant") [n "bmp", JS.Number 480, n "mime"])),
-    JS.Let "preview" JS.Null,
-    JS.If (bin JS.Greater (n "longEdge") (JS.Number 480)) [
-      JS.Do (JS.AssignValue (n "preview") (aw (call (n "renderVariant") [n "bmp", JS.Number 1600, n "mime"])))] [],
-    JS.If (JS.OptionalField (n "bmp") "close") [doM (n "bmp") "close" []] [],
+    JS.Const "allBlobs" (JS.Array []),
+    JS.Const "manifests" (JS.Array []),
+    JS.Let "idx" (JS.Number 0),
+    JS.ForOf "file" (n "files") [
+      JS.Do (JS.Increment (n "idx")),
+      JS.Do (call (n "tell") [f (n "UPLOADER") "progress", JS.Array [
+        bin JS.Add (t "Preparing image ") (bin JS.Add (call (n "String") [n "idx"]) (bin JS.Add (t "/") (call (n "String") [f (n "files") "length"])))]]),
+      JS.Const "res" (aw (call (n "prepareOne") [n "file"])),
+      JS.ForOf "b" (f (n "res") "blobs") [doM (n "allBlobs") "push" [n "b"]],
+      doM (n "manifests") "push" [f (n "res") "manifest"]],
 
-    JS.Const "blobs" (JS.Array [n "full", n "thumb"]),
-    JS.If (n "preview") [doM (n "blobs") "push" [n "preview"]] [],
-    JS.Const "hashes" (m (n "blobs") "map" [fn1 "b" [ret (f (n "b") "hash")]]),
-
+    JS.Const "hashes" (m (n "allBlobs") "map" [fn1 "b" [ret (f (n "b") "hash")]]),
     JS.Do (call (n "tell") [f (n "UPLOADER") "progress", JS.Array [t "Starting upload session…"]]),
     JS.Const "bResp" (aw (call (n "fetch") [t "/upload/begin", JS.Object [
       ("method", t "POST"),
@@ -160,7 +176,7 @@ jsUploadFile u = JS.AsyncDefine "uploadFile" ["file"] [
     JS.Const "missing" (JS.New (n "Set") [bin JS.Or (f (n "bJson") "missing") (JS.Array [])]),
     JS.Const "seen" (JS.New (n "Set") []),
 
-    JS.ForOf "b" (n "blobs") [
+    JS.ForOf "b" (n "allBlobs") [
       JS.If (bin JS.And (m (n "missing") "has" [f (n "b") "hash"]) (JS.Unary JS.Not (m (n "seen") "has" [f (n "b") "hash"]))) [
         doM (n "seen") "add" [f (n "b") "hash"],
         JS.Do (call (n "tell") [f (n "UPLOADER") "progress", JS.Array [bin JS.Add (t "Uploading ") (bin JS.Add (call (n "String") [f (n "b") "width"]) (bin JS.Add (t "×") (call (n "String") [f (n "b") "height"])))]]),
@@ -173,16 +189,10 @@ jsUploadFile u = JS.AsyncDefine "uploadFile" ["file"] [
         JS.If (JS.Unary JS.Not (f (n "pResp") "ok")) [
           JS.Throw (JS.New (n "Error") [aw (m (n "pResp") "text" [])])] []] []],
 
-    JS.Const "manifest" (JS.Object [
-      ("name", bin JS.Or (f (n "file") "name") (t "screenshot")),
-      ("mime", f (n "full") "mime"),
-      ("ext", call (n "extFor") [f (n "full") "mime"]),
-      ("width", f (n "full") "width"),
-      ("height", f (n "full") "height"),
-      ("full", call (n "metaOf") [n "full"]),
-      ("thumb", call (n "metaOf") [n "thumb"]),
-      ("preview", JS.Choose (n "preview") (call (n "metaOf") [n "preview"]) JS.Null)]),
-    JS.Do (call (n "tell") [f (n "UPLOADER") "ready", JS.Array [m (n "JSON") "stringify" [n "manifest"]]])]
+    JS.Const "out" (JS.Choose (bin JS.Equal (f (n "manifests") "length") (JS.Number 1))
+      (JS.Index (n "manifests") (JS.Number 0))
+      (JS.Object [("batch", n "manifests")])),
+    JS.Do (call (n "tell") [f (n "UPLOADER") "ready", JS.Array [m (n "JSON") "stringify" [n "out"]]])]
     "e" [
     JS.Do (call (n "tell") [f (n "UPLOADER") "failed", JS.Array [call (n "String") [bin JS.Or (JS.OptionalField (n "e") "message") (n "e")]]])]
     [JS.Do (JS.AssignValue (n "busy") (JS.Boolean False))]].
@@ -197,13 +207,14 @@ jsOrders u = doM (n "document") "addEventListener" [t "live:uploader", fn1 "e" [
 jsPaste u = doM (n "document") "addEventListener" [t "paste", fn1 "e" [
   JS.Const "cd" (f (n "e") "clipboardData"),
   JS.If (bin JS.Or (JS.Unary JS.Not (n "cd")) (JS.Unary JS.Not (f (n "cd") "items"))) [JS.ReturnVoid] [],
+  JS.Const "found" (JS.Array []),
   JS.ForOf "item" (f (n "cd") "items") [
     JS.If (bin JS.And (f (n "item") "type") (m (f (n "item") "type") "startsWith" [t "image/"])) [
       JS.Const "file" (m (n "item") "getAsFile" []),
-      JS.If (n "file") [
-        doM (n "e") "preventDefault" [],
-        JS.Do (call (n "uploadFile") [n "file"]),
-        JS.ReturnVoid] []] []]]].
+      JS.If (n "file") [doM (n "found") "push" [n "file"]] []] []],
+  JS.If (bin JS.Greater (f (n "found") "length") (JS.Number 0)) [
+    doM (n "e") "preventDefault" [],
+    JS.Do (call (n "uploadFiles") [n "found"])] []]].
 
 jsDragOver u = doM (n "document") "addEventListener" [t "dragover", fn1 "e" [
   JS.Const "tgt" (f (n "e") "target"),
@@ -217,19 +228,19 @@ jsDrop u = doM (n "document") "addEventListener" [t "drop", fn1 "e" [
   doM (n "e") "preventDefault" [],
   JS.Const "files" (JS.OptionalField (f (n "e") "dataTransfer") "files"),
   JS.If (bin JS.And (n "files") (bin JS.Greater (f (n "files") "length") (JS.Number 0))) [
-    JS.Do (call (n "uploadFile") [JS.Index (n "files") (JS.Number 0)])] []]].
+    JS.Do (call (n "uploadFiles") [n "files"])] []]].
 
 jsInput u = doM (n "document") "addEventListener" [t "change", fn1 "e" [
   JS.Const "el" (f (n "e") "target"),
   JS.If (bin JS.Or (JS.Unary JS.Not (n "el")) (JS.Unary JS.Not (JS.OptionalField (n "el") "matches"))) [JS.ReturnVoid] [],
   JS.If (bin JS.Or (JS.Unary JS.Not (m (n "el") "matches" [t "input[data-upload-input]"])) (JS.Unary JS.Not (JS.OptionalField (f (n "el") "files") "length"))) [JS.ReturnVoid] [],
-  JS.Const "file" (JS.Index (f (n "el") "files") (JS.Number 0)),
+  JS.Const "files" (call (f (n "Array") "from") [f (n "el") "files"]),
   JS.Assign (f (n "el") "value") (t ""),
-  JS.Do (call (n "uploadFile") [n "file"])]].
+  JS.Do (call (n "uploadFiles") [n "files"])]].
 
 engineNodes u = [
   JS.Let "pubkey" (t ""),
   JS.Let "busy" (JS.Boolean False),
   jsTell u, jsHex u, jsSha256 u, jsOutMime u, jsExtFor u, jsToBlob u,
-  jsRenderVariant u, jsMetaOf u, jsUploadFile u,
+  jsRenderVariant u, jsMetaOf u, jsPrepareOne u, jsUploadFiles u,
   jsOrders u, jsPaste u, jsDragOver u, jsDrop u, jsInput u].
