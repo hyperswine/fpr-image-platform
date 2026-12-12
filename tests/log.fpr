@@ -2,6 +2,7 @@
 #                  albums, tombstones, Probation/Grant trust tiers, and PoW checks.
 Crypto = use "../src/crypto".
 Log = use "../src/log".
+Upload = use "../src/upload_policy".
 Test = use "std/test".
 F = use "std/file".
 D = use "std/digest".
@@ -38,6 +39,11 @@ main =
   # 1. Register operator handle
   regRec = mustOk "sign reg" (Log.signRecord seed1Hex (Log.RecRegister { handle = "jason", pubkey = pub1, bio = "builder", ts = 100 }));
   _ = mustOk "append reg" (Log.appendRecord [pub1] dir regRec);
+
+  batch = Upload.batchFor pub1 [h1,h2] 100;
+  proof = mustOk "sign batch" (Crypto.signHex seed1Hex (Log.signkeyPrefix + Upload.message batch));
+  authorize = Upload.authorize [pub1] Log.emptyCatalogue;
+  busy = Log.withWriter dir (fn _ -> Log.appendRecord [pub1] dir regRec);
 
   # 2. Publish two images (img1 standalone, img2 in an album)
   pubRec1 = mustOk "sign pub1" (Log.signRecord seed1Hex (Log.RecPublish {
@@ -140,6 +146,15 @@ main =
 
   _ = F.removeAll dir;
   Test.run [
+    Test.that "competing writer refused" (isErr busy),
+    Test.equal "signed batch permits first hash" (Ok pub1) (authorize 100 batch proof h1),
+    Test.equal "retry within expiry" (Ok pub1) (authorize 700 batch proof h2),
+    Test.that "expired upload" (isErr (authorize 701 batch proof h1)),
+    Test.that "future upload" (isErr (authorize 99 batch proof h1)),
+    Test.that "hash outside batch" (isErr (authorize 100 batch proof h3)),
+    Test.that "unsigned upload" (isErr (authorize 100 batch "" h1)),
+    Test.that "modified batch" (isErr (authorize 100 (Upload.batchFor pub1 [h1,h3] 100) proof h1)),
+    Test.that "account no longer eligible" (isErr (Upload.authorize [pub2] Log.emptyCatalogue 100 batch proof h1)),
     Test.that "Ed25519 sign + verify succeeds" sigOk,
     Test.that "Ed25519 verify rejects modified message" (not sigBadMsg),
     Test.that "Ed25519 verify rejects wrong public key" (not sigBadKey),

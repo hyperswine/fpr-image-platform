@@ -567,20 +567,45 @@ replayLines operators cat lines lineNo = case lines of
             Err why -> Err "control.log:{lineNo}: {why}"
           | Ok cat2 -> replayLines operators cat2 rest (lineNo + 1))).
 
+# All writers, including CLI processes, compete for one exclusive file.
+# Fail closed after a crash. Remove .writer only after stopping all writers.
+withWriter : String -> (Unit -> Result a String) -> Result a String .
+withWriter root action =
+  lock = P.join root ".writer";
+  case F.create root of
+    Err why -> Err why
+  | Ok _ -> (case F.createText lock "catalogue writer" of
+      Err why -> Err "writer unavailable, retry: {why}"
+    | Ok _ ->
+        result = action Unit;
+        case F.remove lock of
+          Err why -> Err "check the write outcome before retrying: {why}"
+        | Ok _ -> result).
+
+# Check new submissions without changing how historical revisions replay.
+acceptSubmission operators cat sr = case sr.payload of
+    RecRevise img ->
+      if not (canUploadKey operators cat img.pubkey) then Err "account cannot revise images"
+      else if trustTier operators cat img.pubkey == "probation" and img.visibility != "unlisted" then Err "probation revisions must be unlisted"
+      else applyRecord operators cat sr
+  | _ -> applyRecord operators cat sr.
+
 appendRecord : List String -> String -> SignedRecord -> Result Catalogue String .
-appendRecord operators root sr =
+appendRecord operators root sr = withWriter root (fn _ ->
   case loadCatalogue operators root of
     Err why -> Err why
-  | Ok cat -> (case applyRecord operators cat sr of
-        Err why -> Err why
-      | Ok cat2 ->
-          path = logPath root;
-          line = "{encodeSignedRecord sr}\n";
-          case F.create root of
-            Err why -> Err "create {root}: {why}"
-          | Ok _ -> (case F.appendText path line of
-              Err why -> Err "append control log: {why}"
-            | Ok _ -> Ok cat2)).
+  | Ok cat -> (case acceptSubmission operators cat sr of
+      Err why -> Err why
+    | Ok next ->
+        path = logPath root;
+        previous = if F.exists path then F.readText path else Ok "";
+        case previous of
+          Err why -> Err why
+        | Ok text ->
+            separator = if text == "" or S.endsWith "\n" text then "" else "\n";
+            case F.writeDurable path (text + separator + encodeSignedRecord sr + "\n") of
+              Err why -> Err "persist control log: {why}"
+            | Ok _ -> Ok next)).
 
 # ---- queries, sorting & derived views ----------------------------------------
 

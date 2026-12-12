@@ -1,0 +1,62 @@
+# A signed batch authorizes only its listed SHA-256 digests for ten minutes.
+# Every write checks the current catalogue, including revocations. A retry
+# of the same bytes consumes no extra storage.
+Log = use "log".
+Store = use "store".
+Crypto = use "crypto".
+Clock = use "std/clock".
+S = use "std/string".
+L = use "std/list".
+F = use "std/file".
+P = use "std/path".
+O = use "std/option".
+M = use "std/sortedmap".
+
+message batch = "ip/upload/v1\n{batch}".
+batchFor pub hashes now = "{pub}.{now}.{strJoin "," hashes}".
+validBatch hashes = hashes != Nil and L.length hashes <= 60 and L.all Store.validHash hashes.
+
+authorize operators cat now batch signature hash =
+  case S.split "." batch of
+    [pub, issued, list] ->
+      hashes = S.split "," list;
+      (case S.toInt issued of
+        Err _ -> Err "invalid upload time"
+      | Ok start ->
+          if start > now or now - start > 600 then Err "upload expired"
+          else if not (Store.validHash pub and validBatch hashes and L.member hash hashes) then Err "invalid upload batch"
+          else if not (Log.canUploadKey operators cat pub) then Err "upload permission denied"
+          else if not (Crypto.verifyHex pub (Log.signkeyPrefix + message batch) signature) then Err "invalid upload signature"
+          else Ok pub)
+  | _ -> Err "invalid upload batch".
+
+# Count unfinished uploads as well as published objects. Persist the
+# reservation before the blob so a crash cannot leave unaccounted bytes.
+reserve root cat pub hash bytes =
+  st = Store.Store root;
+  path = P.join root ("pending-" + pub);
+  previous = if F.exists path then F.readText path else Ok "";
+  case previous of
+    Err why -> Err why
+  | Ok text ->
+      owned = L.filter (fn e -> e.latest.pubkey == pub) (M.values cat.images);
+      published = L.concatMap (fn e -> L.concatMap Log.revHashes e.revisions) owned;
+      pending = L.filter (fn h -> Store.has st h and not (L.member h published)) (S.split "\n" text);
+      allHashes = L.unique (hash :: L.append pending published);
+      size = L.fold (fn total h -> total + (if h == hash then bytes else O.withDefault Log.probationMaxBytes (Store.sizeOf st h))) 0 allHashes;
+      if L.length owned >= Log.probationMaxImages or size > Log.probationMaxBytes or L.length allHashes > 3 * Log.probationMaxImages then
+        Err "probation storage quota exceeded"
+      else F.writeDurable path (strJoin "\n" (L.unique (hash :: pending))).
+
+storeAuthorized cfg batch signature hash body =
+  if not (Store.validHash hash) then Err "invalid image hash" else
+  Log.withWriter cfg.root (fn _ ->
+    case Log.loadCatalogue cfg.operators cfg.root of
+      Err why -> Err why
+    | Ok cat -> (case authorize cfg.operators cat (Clock.now Unit) batch signature hash of
+        Err why -> Err why
+      | Ok pub ->
+          allowance = if Log.trustTier cfg.operators cat pub == "probation" then reserve cfg.root cat pub hash (strlen body) else Ok Unit;
+          case allowance of
+            Err why -> Err why
+          | Ok _ -> Store.putBytes (Store.Store cfg.root) (O.Some hash) body)).

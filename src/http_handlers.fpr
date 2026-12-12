@@ -13,6 +13,7 @@
 Store = use "store".
 Img = use "image_header".
 Log = use "log".
+Policy = use "upload_policy".
 Crypto = use "crypto".
 D = use "std/digest".
 H = use "std/http".
@@ -362,7 +363,8 @@ uploadBegin cfg conn req =
             hashes = J.stringListField "hashes" v;
             st = Store.Store cfg.root;
             missing = L.filter (fn h -> Store.validHash h and not (Store.has st h)) hashes;
-            sid = "up-{C.now Unit}-{Sys.timeUs Unit}";
+            sid = Policy.batchFor pub hashes (C.now Unit);
+            if not (Policy.validBatch hashes) then writeText conn 400 "expected 1 to 60 image variants" else
             tier = Log.trustTier cfg.operators cat pub;
             writeJson conn 200 (J.object [("missing", J.strings missing), ("session", J.Text sid), ("tier", J.Text tier)]).
 
@@ -383,7 +385,7 @@ uploadPut cfg conn req =
   parts = S.split "/" rest;
   case parts of
     Nil -> writeText conn 400 "expected PUT /upload/<session>/<hash>\n"
-  | _ :: tail -> (case tail of
+  | session :: tail -> (case tail of
       Nil -> writeText conn 400 "expected PUT /upload/<session>/<hash>\n"
     | hash :: extra -> (case extra of
         _ :: _ -> writeText conn 400 "expected PUT /upload/<session>/<hash>\n"
@@ -391,10 +393,10 @@ uploadPut cfg conn req =
           if not (Store.validHash hash) then writeText conn 400 "invalid target hash\n"
           else case Img.validate req.body of
             Err why -> writeText conn 400 "invalid image: {why}\n"
-          | Ok info -> (case Store.open cfg.root of
-              Err why -> writeText conn 500 "store error: {why}\n"
-            | Ok st -> (case Store.putBytes st (O.Some hash) req.body of
-                Err why -> writeText conn 400 "{why}\n"
+          | Ok info ->
+              signature = O.withDefault "" (H.header "x-upload-signature" req);
+              (case Policy.storeAuthorized cfg session signature hash req.body of
+                Err why -> writeText conn 403 "upload refused: {why}\n"
               | Ok stored ->
                   writeJson conn 200 (J.object [
                     ("bytes", J.Integer info.bytes),
@@ -403,7 +405,7 @@ uploadPut cfg conn req =
                     ("hash", J.Text stored),
                     ("height", J.Integer info.height),
                     ("mime", J.Text info.mime),
-                    ("width", J.Integer info.width)]))))).
+                    ("width", J.Integer info.width)])))).
 
 uploadCommit : HandlerCfg -> ST.Stream -> { method : String, path : String, query : String, headers : List (String, String), body : String } -> Unit .
 uploadCommit cfg conn req =

@@ -1,7 +1,7 @@
 profile extbase.
 # main.fpr -- ip: the image platform origin server, gallery, and CLI tools.
 #
-#   ip serve         [--root=data] [--host=127.0.0.1] [--port=8080] [--keys=keys.txt]
+#   ip serve         [--root=data] [--host=127.0.0.1] [--port=8080] --keys=keys.txt
 #   ip keygen        [--out=operator.key]
 #   ip put           [--root=data] [--expect=HASH] FILE...
 #   ip verify        [--root=data] [--keys=keys.txt]
@@ -15,7 +15,7 @@ profile extbase.
 #                    [--tags=a,b] [--visibility=public|unlisted] [--cover=ID] IMAGE_ID...
 #   ip search        [--root=data] [--sort=latest|oldest|largest|random] [--seed=SEED] QUERY...
 #   ip ocr-index     [--root=data] [--import=FILE]
-#   ip backup        [--root=data] --out=FILE
+#   ip backup        [--root=data] [--keys=FILE] --out=FILE
 #   ip tombstone     [--root=data] --key=FILE [--kind=image|album] [--reason=TEXT] ID
 #   ip sweep         [--root=data] [--keys=keys.txt] [--dry-run]
 
@@ -37,7 +37,7 @@ C = use "std/clock".
 Proc = use "std/proc".
 
 usage = strJoin "\n" [
-  "usage: ip serve         [--root=data] [--host=127.0.0.1] [--port=8080] [--keys=keys.txt]",
+  "usage: ip serve         [--root=data] [--host=127.0.0.1] [--port=8080] --keys=keys.txt",
   "       ip keygen        [--out=operator.key]",
   "       ip put           [--root=data] [--expect=HASH] FILE...",
   "       ip verify        [--root=data] [--keys=keys.txt]",
@@ -51,7 +51,7 @@ usage = strJoin "\n" [
   "                        [--tags=a,b] [--visibility=public|unlisted] [--cover=ID] IMAGE_ID...",
   "       ip search        [--root=data] [--sort=latest|oldest|largest|random] [--seed=SEED] QUERY...",
   "       ip ocr-index     [--root=data] [--import=FILE]",
-  "       ip backup        [--root=data] --out=FILE",
+  "       ip backup        [--root=data] [--keys=FILE] --out=FILE",
   "       ip tombstone     [--root=data] --key=FILE [--kind=image|album] [--reason=TEXT] ID",
   "       ip sweep         [--root=data] [--keys=keys.txt] [--dry-run]"].
 
@@ -74,7 +74,7 @@ dispatch command opts operands =
     else if command == "publish-album" then ["root", "key", "id", "title", "desc", "tags", "visibility", "cover"]
     else if command == "search" then ["root", "sort", "seed"]
     else if command == "ocr-index" then ["root", "import"]
-    else if command == "backup" then ["root", "out"]
+    else if command == "backup" then ["root", "out", "keys"]
     else if command == "tombstone" then ["root", "key", "kind", "reason"]
     else if command == "sweep" then ["root", "keys", "dry-run"]
     else Nil;
@@ -140,7 +140,8 @@ loadOperators opts =
       Err why -> Err "cannot read keys file {path}: {why}"
     | Ok text ->
         lines = L.filter (fn l -> strlen l > 0 and not (S.startsWith "#" l)) (L.map S.trim (S.split "\n" text));
-        Ok lines.
+        if lines == Nil or not (L.all Store.validHash lines) then Err "operator list requires lowercase 64-digit hex public keys"
+        else Ok lines.
 
 readSeedHex : String -> Result String String .
 readSeedHex path =
@@ -170,7 +171,8 @@ serveCommand opts operands =
     | (_, Err why, _) -> PR.fail 1 "ip serve: {why}"
     | (_, _, Err why) -> PR.fail 1 "ip serve: {why}"
     | (Ok port, Ok operators, Ok _) ->
-        if port > 65535 then PR.fail 2 "--port must be at most 65535"
+        if operators == Nil then PR.fail 2 "ip serve requires --keys=FILE with at least one operator"
+        else if port > 65535 then PR.fail 2 "--port must be at most 65535"
         else case App.serve root host port operators (fn p -> Unit) of
           Err why -> PR.fail 1 "ip serve: {why}"
         | Ok _ -> Unit.
@@ -229,6 +231,8 @@ verifyCommand opts operands =
             case Log.loadCatalogue operators root of
               Err why -> PR.fail 1 "ip verify: control log error: {why}"
             | Ok cat ->
+                missing = L.filter (fn hash -> not (Store.has st hash)) (Log.referencedHashes cat);
+                _ = if missing == Nil then Unit else PR.fail 1 "ip verify: {L.length missing} referenced objects missing";
                 _ = print "{L.length names} objects ({damaged} damaged), {cat.recordCount} control log records verified";
                 if damaged > 0 then PR.exit 1 else Unit.
 
@@ -506,7 +510,8 @@ backupCommand opts operands =
   else
     root = optVal "root" "data" opts;
     outPath = optVal "out" "" opts;
-    case Log.loadCatalogue Nil root of
+    operators = case loadOperators opts of Ok allowed -> allowed | Err why -> PR.fail 1 why;
+    case Log.loadCatalogue operators root of
       Err why -> PR.fail 1 "ip backup: control log verification failed: {why}"
     | Ok cat ->
         case Proc.run ["/usr/bin/tar", "-czf", outPath, "-C", root, "."] of

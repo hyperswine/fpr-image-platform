@@ -9,23 +9,26 @@ G = use "std/view".
 J = use "std/json".
 
 Engine = Record {
+  sign : String,
   ready : String,
   progress : String,
   failed : String
 }.
 
-engine : { enc : m -> Wire | r } -> (String -> m) -> (String -> m) -> (String -> m) -> Engine .
-engine codec ready progress failed = {
+engine : { enc : m -> Wire | r } -> (String -> m) -> (String -> m) -> (String -> m) -> (String -> m) -> Engine .
+engine codec sign ready progress failed = {
+  sign = G.openWire 1 "*" codec (sign ""),
   ready = G.openWire 1 "*" codec (ready ""),
   progress = G.openWire 1 "*" codec (progress ""),
   failed = G.openWire 1 "*" codec (failed "")
 }.
 
-Order = Type (SetPubkey String | Clear).
+Order = Type (SetPubkey String | Signed String String | Clear).
 
 order : Order -> String .
 order o = J.render (J.object (case o of
     SetPubkey pub -> [("op", J.Text "set_pubkey"), ("pubkey", J.Text pub)]
+  | Signed batch sig -> [("op", J.Text "signed"), ("batch", J.Text batch), ("sig", J.Text sig)]
   | Clear -> [("op", J.Text "clear")])).
 
 dropZone : List G.Attr .
@@ -46,6 +49,7 @@ script e =
 
 configNode : Engine -> JS.Statement .
 configNode e = JS.Const "UPLOADER" (JS.Object [
+  ("sign", JS.Text e.sign),
   ("ready", JS.Text e.ready),
   ("progress", JS.Text e.progress),
   ("failed", JS.Text e.failed)]).
@@ -173,6 +177,12 @@ jsUploadFiles u = JS.AsyncDefine "uploadFiles" ["fileList"] [
     JS.If (JS.Unary JS.Not (f (n "bResp") "ok")) [
       JS.Throw (JS.New (n "Error") [aw (m (n "bResp") "text" [])])] [],
     JS.Const "bJson" (aw (m (n "bResp") "json" [])),
+    JS.Const "signature" (aw (JS.New (n "Promise") [JS.Function ["resolve","reject"] [
+      JS.Const "timer" (call (n "setTimeout") [JS.Function [] [
+        JS.Do (call (n "reject") [JS.New (n "Error") [t "Upload signing timed out. Retry the upload."]])], JS.Number 30000]),
+      JS.Assign (n "pending") (JS.Object [("batch", f (n "bJson") "session"), ("resolve", n "resolve"), ("timer", n "timer")]),
+      JS.Do (call (n "tell") [f (n "UPLOADER") "sign", JS.Array [f (n "bJson") "session"]])]])),
+    JS.If (JS.Unary JS.Not (n "signature")) [JS.Throw (JS.New (n "Error") [t "Upload signing refused"])] [],
     JS.Const "missing" (JS.New (n "Set") [bin JS.Or (f (n "bJson") "missing") (JS.Array [])]),
     JS.Const "seen" (JS.New (n "Set") []),
 
@@ -184,7 +194,7 @@ jsUploadFiles u = JS.AsyncDefine "uploadFiles" ["fileList"] [
           bin JS.Add (t "/upload/") (bin JS.Add (f (n "bJson") "session") (bin JS.Add (t "/") (f (n "b") "hash"))),
           JS.Object [
             ("method", t "PUT"),
-            ("headers", JS.Object [("content-type", f (n "b") "mime")]),
+            ("headers", JS.Object [("content-type", f (n "b") "mime"), ("x-upload-signature", n "signature")]),
             ("body", f (n "b") "buf")]])),
         JS.If (JS.Unary JS.Not (f (n "pResp") "ok")) [
           JS.Throw (JS.New (n "Error") [aw (m (n "pResp") "text" [])])] []] []],
@@ -195,12 +205,15 @@ jsUploadFiles u = JS.AsyncDefine "uploadFiles" ["fileList"] [
     JS.Do (call (n "tell") [f (n "UPLOADER") "ready", JS.Array [m (n "JSON") "stringify" [n "out"]]])]
     "e" [
     JS.Do (call (n "tell") [f (n "UPLOADER") "failed", JS.Array [call (n "String") [bin JS.Or (JS.OptionalField (n "e") "message") (n "e")]]])]
-    [JS.Do (JS.AssignValue (n "busy") (JS.Boolean False))]].
+    [JS.Assign (n "pending") JS.Null, JS.Do (JS.AssignValue (n "busy") (JS.Boolean False))]].
 
 jsOrders u = doM (n "document") "addEventListener" [t "live:uploader", fn1 "e" [
   JS.Let "o" JS.Null,
   JS.Try [JS.Do (JS.AssignValue (n "o") (m (n "JSON") "parse" [f (n "e") "detail"]))] "_e" [JS.ReturnVoid] [],
   JS.If (bin JS.Or (JS.Unary JS.Not (n "o")) (bin JS.NotEqual (JS.Unary JS.TypeOf (n "o")) (t "object"))) [JS.ReturnVoid] [],
+  JS.If (bin JS.And (n "pending") (bin JS.Equal (f (n "pending") "batch") (f (n "o") "batch"))) [
+    JS.Do (call (n "clearTimeout") [f (n "pending") "timer"]),
+    doM (n "pending") "resolve" [f (n "o") "sig"]] [],
   JS.If (bin JS.Equal (f (n "o") "op") (t "set_pubkey")) [
     JS.Do (JS.AssignValue (n "pubkey") (call (n "String") [bin JS.Or (f (n "o") "pubkey") (t "")]))] []]].
 
@@ -240,6 +253,7 @@ jsInput u = doM (n "document") "addEventListener" [t "change", fn1 "e" [
 
 engineNodes u = [
   JS.Let "pubkey" (t ""),
+  JS.Let "pending" JS.Null,
   JS.Let "busy" (JS.Boolean False),
   jsTell u, jsHex u, jsSha256 u, jsOutMime u, jsExtFor u, jsToBlob u,
   jsRenderVariant u, jsMetaOf u, jsPrepareOne u, jsUploadFiles u,

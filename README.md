@@ -23,9 +23,12 @@ Run tests:
 
 ```bash
 fpr test
+node tests/readiness.cjs build/ip
 ```
 
 ## CLI Usage
+
+For serving, put the operator public keys in `operators.txt`, one lowercase 64-digit hex value per line. The server refuses missing or empty lists. Browser clients now sign a batch of up to 60 variant hashes with a 10-minute lifetime. Reload any open tabs when upgrading. Third-party upload clients must send the Ed25519 signature of `fpr-signkey/v1\nip/upload/v1\n` followed by the exact session string in the `X-Upload-Signature` header as hex for each PUT. See [Milestone 6](docs/MILESTONE-6.md).
 
 ```bash
 build/ip keygen --out=operator.key
@@ -37,7 +40,7 @@ build/ip ocr-index --root=data
 build/ip search --root=data tag:sky type:png
 build/ip search --root=data 'text:"NE555"'
 build/ip backup --root=data --out=backup.tar.gz
-build/ip serve --root=data --host=127.0.0.1 --port=8080
+build/ip serve --root=data --host=127.0.0.1 --port=8080 --keys=operators.txt
 build/ip verify --root=data
 build/ip tombstone --root=data --key=operator.key <id>
 build/ip sweep --root=data

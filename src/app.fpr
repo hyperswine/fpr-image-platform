@@ -18,6 +18,7 @@ Store = use "store".
 Handlers = use "http_handlers".
 Clip = use "clipboard".
 Up = use "uploader".
+Policy = use "upload_policy".
 Viewer = use "viewer".
 Keys = use "std/signkey".
 Live = use "std/live".
@@ -172,6 +173,7 @@ Msg = Type (
   | ForgetKey
   | RequestRegister String
   | UploadProgress String
+  | SignUpload String
   | UploadReady String
   | UploadFailed String
   | ToggleVisibility
@@ -184,6 +186,7 @@ Msg = Type (
 # Queue of records waiting to be signed sequentially by std/signkey (1 for single image/tombstone/register, N+1 for batch album).
 PendingSign = Type (
     NoPending
+  | PendingUpload String
   | PendingQueue (List Log.RecordKind) String
 ).
 
@@ -417,6 +420,11 @@ updateMsg sid s msg model = case msg of
       (putSess { s | uploadStatus = status, uploadError = "" } model, Nil)
   | UploadFailed why ->
       (putSess { s | uploadStatus = "", uploadError = why, pending = NoPending } model, Nil)
+  | SignUpload batch ->
+      if s.pending != NoPending or not (S.startsWith (s.pubkey + ".") batch) then
+        (model, [Live.Emit sid "uploader" (Up.order (Up.Signed batch ""))])
+      else (putSess { s | pending = PendingUpload batch } model,
+        [Live.Emit sid "signkey" (Keys.order (Keys.Sign (Policy.message batch)))])
   | UploadReady manifestJson ->
       if not (Log.canUploadKey model.operators model.cat s.pubkey) then
         (putSess { s | uploadStatus = "", uploadError = "Register a handle first (or use an allowlisted operator key) to upload." } model, Nil)
@@ -453,6 +461,8 @@ updateMsg sid s msg model = case msg of
 handleSigned : Int -> Session -> String -> String -> Model -> (Model, List (Live.Cmd Msg)) .
 handleSigned sid s pub sig model = case s.pending of
     NoPending -> (model, Nil)
+  | PendingUpload batch ->
+      (putSess { s | pending = NoPending } model, [Live.Emit sid "uploader" (Up.order (Up.Signed batch sig))])
   | PendingQueue Nil _ -> (putSess { s | pending = NoPending } model, Nil)
   | PendingQueue (rec :: rest) destUrl ->
       sr = { v = Log.recordVersion, payload = rec, sig = sig };
@@ -959,7 +969,7 @@ pageScript : Unit -> String .
 pageScript u =
   keys = Keys.engine "image-cswine-cloud" @Msg KeyFound KeySigned KeyFailed;
   clip = Clip.engine @Msg Copied CopyFailed;
-  up = Up.engine @Msg UploadReady UploadProgress UploadFailed;
+  up = Up.engine @Msg SignUpload UploadReady UploadProgress UploadFailed;
   vw = Viewer.engine @Msg Copied CopyFailed;
   strJoin "\n" [LJ.src Unit, Keys.script keys, Clip.script clip, Up.script up, Viewer.script vw].
 
