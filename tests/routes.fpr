@@ -6,6 +6,7 @@ App = use "../src/app".
 Clip = use "../src/clipboard".
 Up = use "../src/uploader".
 Log = use "../src/log".
+Ocr = use "../src/ocr".
 Crypto = use "../src/crypto".
 Live = use "std/live".
 Test = use "std/test".
@@ -26,6 +27,7 @@ mkProj : App.Route -> Log.Catalogue -> List String -> String -> App.Proj .
 mkProj route cat ops pub = {
   route = route,
   cat = cat,
+  ocr = Ocr.emptyIndex Unit,
   operators = ops,
   pubkey = pub,
   keyError = "",
@@ -142,8 +144,8 @@ main =
     Test.equal "parseRoute parses /search?q=..." (App.SearchRoute "tag:sky" "largest" 1 24 "1") pSearch.route,
     Test.equal "parseRoute parses /i/<id>" (App.ImageRoute "sunset1" O.None App.emptyViewerParams) pImage.route,
     Test.equal "parseRoute parses /i/<id>/v/<rev>" (App.ImageRoute "sunset1" (O.Some 1) App.emptyViewerParams) pImageRev.route,
-    Test.equal "parseRoute parses detail link ?x=&y=&zoom=" (App.ImageRoute "sunset1" (O.Some 2) { x = O.Some 120, y = O.Some 80, zoom = O.Some "2.5", compare = O.None }) pImageDetail.route,
-    Test.equal "parseRoute parses revision compare ?compare=1" (App.ImageRoute "sunset1" (O.Some 2) { x = O.None, y = O.None, zoom = O.None, compare = O.Some 1 }) pImageCompare.route,
+    Test.equal "parseRoute parses detail link ?x=&y=&zoom=" (App.ImageRoute "sunset1" (O.Some 2) { x = O.Some 120, y = O.Some 80, zoom = O.Some "2.5", compare = O.None, highlight = O.None }) pImageDetail.route,
+    Test.equal "parseRoute parses revision compare ?compare=1" (App.ImageRoute "sunset1" (O.Some 2) { x = O.None, y = O.None, zoom = O.None, compare = O.Some 1, highlight = O.None }) pImageCompare.route,
     Test.equal "parseRoute parses /a/<album>" (App.AlbumRoute "trip1") pAlbum.route,
     Test.equal "parseRoute parses /tag/<tag>" (App.TagRoute "sydney" "latest" 1 24 "1") pTag.route,
     Test.equal "parseRoute parses /@<handle>" (App.HandleRoute "jason" "latest" 1 24 "1") pHandle.route,

@@ -1,0 +1,109 @@
+profile extbase.
+# tests/ocr.fpr -- async OCR index, TSV parsing, text:"..." search,
+#                  match attribution, region highlighting, and visibility/tombstone removal.
+App = use "../src/app".
+Ocr = use "../src/ocr".
+Search = use "../src/search".
+Log = use "../src/log".
+Crypto = use "../src/crypto".
+Test = use "std/test".
+D = use "std/digest".
+F = use "std/file".
+G = use "std/view".
+S = use "std/string".
+L = use "std/list".
+O = use "std/option".
+
+mustOk : String -> Result a String -> a .
+mustOk label r = case r of Ok v -> v | Err why -> error "{label}: {why}".
+
+renderedHtml : G.Node -> String .
+renderedHtml node = case G.renderStyled node of (statics, _) -> strJoin "" statics.
+
+feedIds : List Log.FeedItem -> List String .
+feedIds items = L.map (fn it -> case it of Log.FeedImage e -> e.id | Log.FeedAlbum a -> a.id) items.
+
+main =
+  seedHex = D.sha256 "ocr-test-seed";
+  pubHex = mustOk "pub" (Crypto.publicKeyHex seedHex);
+  hPub = D.sha256 "ocr-public-schematic";
+  hUnlisted = D.sha256 "ocr-unlisted-secret";
+  vPub = { hash = hPub, width = 800, height = 600, bytes = 4096, mime = "image/png" };
+  vUnl = { hash = hUnlisted, width = 800, height = 600, bytes = 4096, mime = "image/png" };
+
+  # Parse a realistic Tesseract TSV output
+  sampleTsv = strJoin "\n" [
+    "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext",
+    "5\t1\t1\t1\t1\t1\t120\t64\t52\t18\t96\tNE555",
+    "5\t1\t1\t1\t1\t2\t180\t64\t48\t18\t95\tTIMER",
+    "5\t1\t1\t1\t2\t1\t300\t220\t40\t16\t92\tR1=10k"];
+  parsed = Ocr.parseTsv hPub sampleTsv;
+
+  # Persist and reload OCR index on disk
+  tmpRoot = "build/test-ocr-{Sys.timeUs Unit}";
+  _ = mustOk "save pub" (Ocr.saveEntry tmpRoot parsed);
+  _ = mustOk "save unl" (Ocr.saveEntry tmpRoot {
+    hash = hUnlisted,
+    text = "NE555 PRIVATE BOARD",
+    boxes = [{ text = "NE555", x = 10, y = 10, w = 40, h = 15 }] });
+  idx = Ocr.loadIndex tmpRoot;
+  _ = F.removeAll tmpRoot;
+
+  # Build catalogue with one public image and one unlisted image, both containing "NE555" in OCR
+  r1 = mustOk "r1" (Log.signRecord seedHex (Log.RecPublish {
+    id = "schem1", rev = 1, prev = "", pubkey = pubHex, title = "Blinker Schematic",
+    description = "", tags = ["pcb"], visibility = "public",
+    mime = "image/png", ext = "png", width = 800, height = 600, hasAlpha = False,
+    thumb = vPub, preview = O.None, full = vPub, ts = 100 }));
+  r2 = mustOk "r2" (Log.signRecord seedHex (Log.RecPublish {
+    id = "priv1", rev = 1, prev = "", pubkey = pubHex, title = "Draft Board",
+    description = "", tags = ["pcb"], visibility = "unlisted",
+    mime = "image/png", ext = "png", width = 800, height = 600, hasAlpha = False,
+    thumb = vUnl, preview = O.None, full = vUnl, ts = 110 }));
+  tomb = mustOk "tomb" (Log.signRecord seedHex (Log.RecTombstone {
+    target = "schem1", kind = "image", pubkey = pubHex, reason = "removed", ts = 120 }));
+
+  cat1 = mustOk "a1" (Log.applyRecord [pubHex] Log.emptyCatalogue r1);
+  cat2 = mustOk "a2" (Log.applyRecord [pubHex] cat1 r2);
+  catTomb = mustOk "a3" (Log.applyRecord [pubHex] cat2 tomb);
+
+  hitsActive = feedIds (Search.searchCatalogueWithOcr cat2 idx "text:\"NE555 TIMER\"" "latest" "0");
+  hitsAfterTomb = feedIds (Search.searchCatalogueWithOcr catTomb idx "text:\"NE555 TIMER\"" "latest" "0");
+  hitsMiss = feedIds (Search.searchCatalogueWithOcr cat2 idx "text:ATMEGA328" "latest" "0");
+
+  # Verify search attribution snippet & viewer highlight box rendering
+  searchProj = {
+    route = App.parseRoute "/search?q=text%3ANE555",
+    cat = cat2,
+    ocr = idx,
+    operators = [pubHex],
+    pubkey = pubHex,
+    keyError = "",
+    uploadStatus = "",
+    uploadError = "",
+    uploadVisibility = "public",
+    lastCopied = ""
+  };
+  viewerProj = {
+    route = App.parseRoute "/i/schem1?highlight=NE555",
+    cat = cat2,
+    ocr = idx,
+    operators = [pubHex],
+    pubkey = pubHex,
+    keyError = "",
+    uploadStatus = "",
+    uploadError = "",
+    uploadVisibility = "public",
+    lastCopied = ""
+  };
+  searchHtml = renderedHtml (App.viewTree searchProj);
+  viewerHtml = renderedHtml (App.viewTree viewerProj);
+
+  Test.run [
+    Test.equal "parseTsv extracts full text" "NE555 TIMER R1=10k" parsed.text,
+    Test.equal "parseTsv extracts 3 word boxes" 3 (L.length parsed.boxes),
+    Test.equal "text:\"NE555 TIMER\" matches public image and excludes unlisted image" ["schem1"] hitsActive,
+    Test.equal "tombstoned image immediately disappears from OCR search" Nil hitsAfterTomb,
+    Test.equal "non-matching text: term returns empty" Nil hitsMiss,
+    Test.that "search card renders OCR match snippet and highlight link" (S.contains "OCR: NE555 TIMER" searchHtml and S.contains "?highlight=ne555" searchHtml),
+    Test.that "viewer renders OCR bounding box overlay for ?highlight=NE555" (S.contains "data-ocr-box=\"NE555\"" viewerHtml)].

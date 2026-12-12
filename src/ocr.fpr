@@ -1,0 +1,181 @@
+# ocr.fpr -- rebuildable out-of-process OCR index for async text:"..." search
+#            and pixel-coordinate region highlighting.
+#
+# Stored at <root>/ocr-index.jsonl (one JSON object per blob hash):
+#   {"boxes":[{"h":18,"text":"NE555","w":52,"x":120,"y":64}],"hash":"...","text":"NE555 timer"}
+#
+# The index is purely derived from immutable /o/<hash> blobs and can be rebuilt
+# at any time via `ip ocr-index`. Visibility and tombstone filtering are always
+# enforced at query time against Log.Catalogue.
+
+Store = use "store".
+F = use "std/file".
+J = use "std/json".
+P = use "std/path".
+S = use "std/string".
+L = use "std/list".
+O = use "std/option".
+M = use "std/sortedmap".
+Proc = use "std/proc".
+
+OcrBox = Record {
+  text : String,
+  x : Int,
+  y : Int,
+  w : Int,
+  h : Int
+}.
+
+OcrEntry = Record {
+  hash : String,
+  text : String,
+  boxes : List OcrBox
+}.
+
+OcrIndex = Record {
+  byHash : M.SortedMap String OcrEntry
+}.
+
+emptyIndex : Unit -> OcrIndex .
+emptyIndex _ = { byHash = M.empty S.compare }.
+
+indexPath : String -> String .
+indexPath root = P.join root "ocr-index.jsonl".
+
+# ---- JSON codec --------------------------------------------------------------
+
+boxToJson : OcrBox -> J.Value .
+boxToJson b = J.object [
+  ("h", J.Integer b.h),
+  ("text", J.Text b.text),
+  ("w", J.Integer b.w),
+  ("x", J.Integer b.x),
+  ("y", J.Integer b.y)].
+
+entryToJson : OcrEntry -> J.Value .
+entryToJson e = J.object [
+  ("boxes", J.Sequence (L.map boxToJson e.boxes)),
+  ("hash", J.Text e.hash),
+  ("text", J.Text e.text)].
+
+boxFromJson : J.Value -> O.Option OcrBox .
+boxFromJson v =
+  case (J.stringField "text" v, J.intField "x" v, J.intField "y" v, J.intField "w" v, J.intField "h" v) of
+    (O.Some txt, O.Some x, O.Some y, O.Some w, O.Some h) ->
+      if strlen txt > 0 and w > 0 and h > 0 then O.Some { text = txt, x = x, y = y, w = w, h = h }
+      else O.None
+  | _ -> O.None.
+
+decodeEntry : String -> Result OcrEntry String .
+decodeEntry line =
+  case J.parse line of
+    Err why -> Err why
+  | Ok v -> (case (J.stringField "hash" v, J.stringField "text" v) of
+      (O.Some h, O.Some txt) ->
+        if not (Store.validHash h) then Err "invalid hash"
+        else
+          boxes = case J.field "boxes" v of
+              O.Some (J.Sequence items) -> L.filterMap boxFromJson items
+            | _ -> Nil;
+          Ok { hash = h, text = txt, boxes = boxes }
+    | _ -> Err "missing hash or text").
+
+# ---- disk persistence --------------------------------------------------------
+
+loadIndex : String -> OcrIndex .
+loadIndex root =
+  path = indexPath root;
+  if not (F.exists path) then emptyIndex Unit
+  else case F.readText path of
+    Err _ -> emptyIndex Unit
+  | Ok text ->
+      lines = L.filter (fn l -> strlen (S.trim l) > 0) (S.split "\n" text);
+      m = L.fold (fn acc line -> case decodeEntry line of
+          Ok e -> M.insert e.hash e acc
+        | Err _ -> acc) (M.empty S.compare) lines;
+      { byHash = m }.
+
+saveEntry : String -> OcrEntry -> Result Unit String .
+saveEntry root entry =
+  case F.create root of
+    Err why -> Err "create {root}: {why}"
+  | Ok _ -> F.appendText (indexPath root) "{J.render (entryToJson entry)}\n".
+
+getEntry : OcrIndex -> String -> O.Option OcrEntry .
+getEntry idx hash = M.get hash idx.byHash.
+
+# ---- Tesseract TSV parser & out-of-process worker ----------------------------
+
+nthStr : Int -> List String -> String .
+nthStr i xs = O.withDefault "" (L.head (L.drop i xs)).
+
+parseTsvLine : String -> O.Option OcrBox .
+parseTsvLine line =
+  cols = S.split "\t" line;
+  if L.length cols < 12 then O.None
+  else
+    txt = S.trim (nthStr 11 cols);
+    if strlen txt == 0 then O.None
+    else case (S.toInt (nthStr 6 cols), S.toInt (nthStr 7 cols), S.toInt (nthStr 8 cols), S.toInt (nthStr 9 cols)) of
+      (Ok x, Ok y, Ok w, Ok h) ->
+        if w > 0 and h > 0 then O.Some { text = txt, x = x, y = y, w = w, h = h } else O.None
+    | _ -> O.None.
+
+parseTsv : String -> String -> OcrEntry .
+parseTsv hash tsv =
+  lines = L.drop 1 (S.split "\n" tsv);
+  boxes = L.filterMap parseTsvLine lines;
+  fullText = strJoin " " (L.map (fn b -> b.text) boxes);
+  { hash = hash, text = fullText, boxes = boxes }.
+
+findTesseract : Unit -> O.Option String .
+findTesseract _ =
+  if F.exists "/opt/homebrew/bin/tesseract" then O.Some "/opt/homebrew/bin/tesseract"
+  else if F.exists "/usr/local/bin/tesseract" then O.Some "/usr/local/bin/tesseract"
+  else if F.exists "/usr/bin/tesseract" then O.Some "/usr/bin/tesseract"
+  else O.None.
+
+runTesseract : String -> String -> Result OcrEntry String .
+runTesseract hash imgPath =
+  case findTesseract Unit of
+    O.None -> Err "tesseract binary not found (install via brew install tesseract)"
+  | O.Some bin -> (case Proc.run [bin, imgPath, "stdout", "tsv"] of
+      Err why -> Err "tesseract failed: {why}"
+    | Ok r ->
+        if r.status != 0 then Err "tesseract exited with status {r.status}"
+        else Ok (parseTsv hash r.out)).
+
+# ---- match attribution & region highlighting ---------------------------------
+
+matchesTerms : OcrIndex -> String -> List String -> Bool .
+matchesTerms idx hash terms =
+  if terms == Nil then True
+  else case M.get hash idx.byHash of
+    O.None -> False
+  | O.Some entry ->
+      low = S.toLower entry.text;
+      L.all (fn term -> S.contains term low) terms.
+
+matchingBoxes : OcrEntry -> String -> List OcrBox .
+matchingBoxes entry rawTerm =
+  term = S.toLower (S.trim rawTerm);
+  if strlen term == 0 then Nil
+  else
+    words = L.filter (fn w -> strlen w > 0) (S.split " " term);
+    L.filter (fn b ->
+      bt = S.toLower b.text;
+      S.contains term bt or L.any (fn w -> S.contains w bt) words) entry.boxes.
+
+snippet : OcrEntry -> String -> String .
+snippet entry rawTerm =
+  txt = entry.text;
+  if strlen txt == 0 then ""
+  else
+    term = S.toLower (S.trim rawTerm);
+    case S.indexOf term (S.toLower txt) of
+      O.None -> if strlen txt > 120 then "{S.left 120 txt}…" else txt
+    | O.Some pos ->
+        start = if pos > 30 then pos - 30 else 0;
+        sub = S.dropLeft start txt;
+        clipped = if strlen sub > 120 then "{S.left 120 sub}…" else sub;
+        if start > 0 then "…{clipped}" else clipped.

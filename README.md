@@ -33,9 +33,16 @@ build/ip register --root=data --key=operator.key --handle=jason
 build/ip grant --root=data --key=operator.key --pubkey=<hex> --role=trusted
 build/ip publish --root=data --key=operator.key --title="Sunset" --tags=sky,photo photo.png
 build/ip revise --root=data --key=operator.key --title="Sunset v2" <id> photo-v2.png
+build/ip ocr-index --root=data
 build/ip search --root=data tag:sky type:png
+build/ip search --root=data 'text:"NE555"'
+build/ip backup --root=data --out=backup.tar.gz
 build/ip serve --root=data --host=127.0.0.1 --port=8080
 build/ip verify --root=data
 build/ip tombstone --root=data --key=operator.key <id>
 build/ip sweep --root=data
 ```
+
+## Deployment (Mac M1 Mini + Linode)
+
+See `deploy/macmini/README.md` for running `ip` on `jq@jqs-mac-mini-1` (`100.107.153.43:6721`) via `launchd` behind nginx on `localhost-0` (`image.cswine.cloud`).

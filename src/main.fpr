@@ -14,6 +14,8 @@ profile extbase.
 #   ip publish-album [--root=data] --key=FILE [--id=ID] [--title=TITLE] [--desc=TEXT]
 #                    [--tags=a,b] [--visibility=public|unlisted] [--cover=ID] IMAGE_ID...
 #   ip search        [--root=data] [--sort=latest|oldest|largest|random] [--seed=SEED] QUERY...
+#   ip ocr-index     [--root=data] [--import=FILE]
+#   ip backup        [--root=data] --out=FILE
 #   ip tombstone     [--root=data] --key=FILE [--kind=image|album] [--reason=TEXT] ID
 #   ip sweep         [--root=data] [--keys=keys.txt] [--dry-run]
 
@@ -21,6 +23,7 @@ App = use "app".
 Store = use "store".
 Img = use "image_header".
 Log = use "log".
+Ocr = use "ocr".
 Search = use "search".
 Crypto = use "crypto".
 PR = use "std/program".
@@ -47,6 +50,8 @@ usage = strJoin "\n" [
   "       ip publish-album [--root=data] --key=FILE [--id=ID] [--title=TITLE] [--desc=TEXT]",
   "                        [--tags=a,b] [--visibility=public|unlisted] [--cover=ID] IMAGE_ID...",
   "       ip search        [--root=data] [--sort=latest|oldest|largest|random] [--seed=SEED] QUERY...",
+  "       ip ocr-index     [--root=data] [--import=FILE]",
+  "       ip backup        [--root=data] --out=FILE",
   "       ip tombstone     [--root=data] --key=FILE [--kind=image|album] [--reason=TEXT] ID",
   "       ip sweep         [--root=data] [--keys=keys.txt] [--dry-run]"].
 
@@ -68,6 +73,8 @@ dispatch command opts operands =
     else if command == "revise" then ["root", "key", "title", "desc", "tags", "visibility", "thumb", "preview"]
     else if command == "publish-album" then ["root", "key", "id", "title", "desc", "tags", "visibility", "cover"]
     else if command == "search" then ["root", "sort", "seed"]
+    else if command == "ocr-index" then ["root", "import"]
+    else if command == "backup" then ["root", "out"]
     else if command == "tombstone" then ["root", "key", "kind", "reason"]
     else if command == "sweep" then ["root", "keys", "dry-run"]
     else Nil;
@@ -84,6 +91,8 @@ dispatch command opts operands =
       else if command == "revise" then reviseCommand opts operands
       else if command == "publish-album" then publishAlbumCommand opts operands
       else if command == "search" then searchCommand opts operands
+      else if command == "ocr-index" then ocrIndexCommand opts operands
+      else if command == "backup" then backupCommand opts operands
       else if command == "tombstone" then tombstoneCommand opts operands
       else if command == "sweep" then sweepCommand opts operands
       else PR.fail 2 usage.
@@ -451,11 +460,60 @@ searchCommand opts operands =
   case Log.loadCatalogue Nil root of
     Err why -> PR.fail 1 "ip search: {why}"
   | Ok cat ->
-      items = Search.searchCatalogue cat q sort seed;
+      ocr = Ocr.loadIndex root;
+      items = Search.searchCatalogueWithOcr cat ocr q sort seed;
       _ = L.fold (fn _ item -> case item of
           Log.FeedImage e -> _ = print "/i/{e.id}  {e.latest.width}x{e.latest.height}  {e.latest.title}"; Unit
         | Log.FeedAlbum a -> _ = print "/a/{a.id}  album({L.length a.items})  {a.title}"; Unit) Unit items;
       Unit.
+
+# ---- ip ocr-index ------------------------------------------------------------
+
+ocrIndexCommand : List (String, String) -> List String -> Unit .
+ocrIndexCommand opts operands =
+  if operands != Nil then PR.fail 2 "ip ocr-index takes no operands\n{usage}"
+  else
+    root = optVal "root" "data" opts;
+    if hasOpt "import" opts then
+      impPath = optVal "import" "" opts;
+      case F.readText impPath of
+        Err why -> PR.fail 1 "ip ocr-index: read {impPath}: {why}"
+      | Ok text ->
+          lines = L.filter (fn l -> strlen (S.trim l) > 0) (S.split "\n" text);
+          added = L.fold (fn n line -> case Ocr.decodeEntry line of
+              Ok e -> (case Ocr.saveEntry root e of Ok _ -> n + 1 | Err _ -> n)
+            | Err _ -> n) 0 lines;
+          print "imported {added} OCR index record(s) into {Ocr.indexPath root}"
+    else
+      case (Store.open root, Log.loadCatalogue Nil root) of
+        (Err why, _) -> PR.fail 1 "ip ocr-index: {why}"
+      | (_, Err why) -> PR.fail 1 "ip ocr-index: {why}"
+      | (Ok st, Ok cat) ->
+          idx = Ocr.loadIndex root;
+          hashes = L.unique (L.map (fn e -> e.latest.full.hash) (L.filterMap (fn item -> case item of Log.FeedImage e -> O.Some e | _ -> O.None) (Log.publicFeedSorted cat "latest" "0")));
+          pending = L.filter (fn h -> case Ocr.getEntry idx h of O.Some _ -> False | O.None -> True) hashes;
+          (okCnt, errCnt) = L.fold (fn acc h -> case acc of (okN, errN) ->
+            case Ocr.runTesseract h (Store.objectPath st h) of
+              Ok entry -> (case Ocr.saveEntry root entry of Ok _ -> (okN + 1, errN) | Err _ -> (okN, errN + 1))
+            | Err why -> _ = Sys.stderr "ip ocr-index: {S.left 12 h}: {why}\n"; (okN, errN + 1)) (0, 0) pending;
+          print "indexed {okCnt} new image(s) ({errCnt} failed, {L.length hashes - L.length pending} already indexed)".
+
+# ---- ip backup ---------------------------------------------------------------
+
+backupCommand : List (String, String) -> List String -> Unit .
+backupCommand opts operands =
+  if operands != Nil or not (hasOpt "out" opts) then PR.fail 2 "ip backup requires --out=FILE\n{usage}"
+  else
+    root = optVal "root" "data" opts;
+    outPath = optVal "out" "" opts;
+    case Log.loadCatalogue Nil root of
+      Err why -> PR.fail 1 "ip backup: control log verification failed: {why}"
+    | Ok cat ->
+        case Proc.run ["/usr/bin/tar", "-czf", outPath, "-C", root, "."] of
+          Err why -> PR.fail 1 "ip backup: tar failed: {why}"
+        | Ok r ->
+            if r.status != 0 then PR.fail 1 "ip backup: tar exited with status {r.status}"
+            else print "backed up {root} ({cat.recordCount} control log records) to {outPath}".
 
 # ---- ip tombstone ------------------------------------------------------------
 

@@ -15,6 +15,7 @@
 #   "quoted phrase" / words  case-insensitive match across title, description, tags, handle, id
 
 Log = use "log".
+Ocr = use "ocr".
 S = use "std/string".
 L = use "std/list".
 O = use "std/option".
@@ -22,6 +23,7 @@ M = use "std/sortedmap".
 
 Query = Record {
   terms : List String,
+  textTerms : List String,
   tags : List String,
   excludeTags : List String,
   user : O.Option String,
@@ -40,6 +42,7 @@ Query = Record {
 emptyQuery : Query .
 emptyQuery = {
   terms = Nil,
+  textTerms = Nil,
   tags = Nil,
   excludeTags = Nil,
   user = O.None,
@@ -155,6 +158,9 @@ applyToken q raw =
   else if S.startsWith "orientation:" low then
     v = S.dropLeft 12 low;
     if v == "landscape" or v == "portrait" or v == "square" then { q | orientation = O.Some v } else q
+  else if S.startsWith "text:" low then
+    v = S.trim (S.dropLeft 5 low);
+    if strlen v > 0 then { q | textTerms = v :: q.textTerms } else q
   else if low == "has:transparency" or low == "has:alpha" then
     { q | requireAlpha = True }
   else
@@ -163,7 +169,7 @@ applyToken q raw =
 parseQuery : String -> Query .
 parseQuery raw =
   q = L.fold applyToken emptyQuery (tokenize raw);
-  { q | terms = L.reverse q.terms, tags = L.reverse q.tags, excludeTags = L.reverse q.excludeTags }.
+  { q | terms = L.reverse q.terms, textTerms = L.reverse q.textTerms, tags = L.reverse q.tags, excludeTags = L.reverse q.excludeTags }.
 
 # ---- evaluation --------------------------------------------------------------
 
@@ -181,8 +187,8 @@ matchesTerms : List String -> String -> Bool .
 matchesTerms terms haystack =
   L.all (fn term -> S.contains term haystack) terms.
 
-imageMatches : Log.Catalogue -> Query -> Log.ImageEntry -> Bool .
-imageMatches cat q entry =
+imageMatches : Log.Catalogue -> Ocr.OcrIndex -> Query -> Log.ImageEntry -> Bool .
+imageMatches cat ocr q entry =
   r = entry.latest;
   handle = S.toLower (Log.rawHandleForPubkey cat r.pubkey);
   tagsOk = L.all (hasTag r.tags) q.tags and not (L.any (hasTag r.tags) q.excludeTags);
@@ -196,6 +202,7 @@ imageMatches cat q entry =
   beforeOk = case q.beforeTs of O.None -> True | O.Some ts -> r.ts <= ts;
   orientOk = case q.orientation of O.None -> True | O.Some o -> matchesOrientation o r.width r.height;
   alphaOk = (not q.requireAlpha) or r.hasAlpha;
+  ocrOk = Ocr.matchesTerms ocr r.full.hash q.textTerms;
   albumOk = case q.albumId of
       O.None -> True
     | O.Some aid -> (case Log.getAlbum cat aid of
@@ -203,12 +210,13 @@ imageMatches cat q entry =
       | O.None -> False);
   haystack = S.toLower "{entry.id} {r.title} {r.description} {strJoin " " r.tags} {handle}";
   r.visibility == "public" and tagsOk and userOk and mimeOk and minWOk and maxWOk and
-  minHOk and maxHOk and afterOk and beforeOk and orientOk and alphaOk and albumOk and
+  minHOk and maxHOk and afterOk and beforeOk and orientOk and alphaOk and ocrOk and albumOk and
   matchesTerms q.terms haystack.
 
 hasImageOnlyFilter : Query -> Bool .
 hasImageOnlyFilter q =
   q.requireAlpha or
+  q.textTerms != Nil or
   (case q.mimeType of O.Some _ -> True | O.None -> False) or
   (case q.minWidth of O.Some _ -> True | O.None -> False) or
   (case q.maxWidth of O.Some _ -> True | O.None -> False) or
@@ -229,9 +237,12 @@ albumMatches cat q alb =
     haystack = S.toLower "{alb.id} {alb.title} {alb.description} {strJoin " " alb.tags} {handle}";
     tagsOk and userOk and afterOk and beforeOk and albumOk and matchesTerms q.terms haystack.
 
-searchCatalogue : Log.Catalogue -> String -> String -> String -> List Log.FeedItem .
-searchCatalogue cat rawQuery sort seed =
+searchCatalogueWithOcr : Log.Catalogue -> Ocr.OcrIndex -> String -> String -> String -> List Log.FeedItem .
+searchCatalogueWithOcr cat ocr rawQuery sort seed =
   q = parseQuery rawQuery;
-  imgs = L.filterMap (fn e -> if imageMatches cat q e then O.Some (Log.FeedImage e) else O.None) (M.values cat.images);
+  imgs = L.filterMap (fn e -> if imageMatches cat ocr q e then O.Some (Log.FeedImage e) else O.None) (M.values cat.images);
   albs = L.filterMap (fn a -> if albumMatches cat q a then O.Some (Log.FeedAlbum a) else O.None) (M.values cat.albums);
   Log.sortFeed sort seed (L.append imgs albs).
+
+searchCatalogue : Log.Catalogue -> String -> String -> String -> List Log.FeedItem .
+searchCatalogue cat rawQuery sort seed = searchCatalogueWithOcr cat (Ocr.emptyIndex Unit) rawQuery sort seed.

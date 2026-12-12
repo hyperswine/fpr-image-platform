@@ -12,6 +12,7 @@
 #   /@<handle>            uploader profile gallery
 
 Log = use "log".
+Ocr = use "ocr".
 Search = use "search".
 Store = use "store".
 Handlers = use "http_handlers".
@@ -40,11 +41,12 @@ ViewerParams = Record {
   x : O.Option Int,
   y : O.Option Int,
   zoom : O.Option String,
-  compare : O.Option Int
+  compare : O.Option Int,
+  highlight : O.Option String
 }.
 
 emptyViewerParams : ViewerParams .
-emptyViewerParams = { x = O.None, y = O.None, zoom = O.None, compare = O.None }.
+emptyViewerParams = { x = O.None, y = O.None, zoom = O.None, compare = O.None, highlight = O.None }.
 
 Route = Type (
     GalleryRoute String Int Int String
@@ -92,7 +94,8 @@ parseViewerParams params = {
   x = paramOptInt "x" params,
   y = paramOptInt "y" params,
   zoom = paramOptStr "zoom" params,
-  compare = paramOptPosInt "compare" params
+  compare = paramOptPosInt "compare" params,
+  highlight = paramOptStr "highlight" params
 }.
 
 parseImageRoute : String -> List (String, String) -> Route .
@@ -200,12 +203,14 @@ Model = Record {
   root : String,
   operators : List String,
   cat : Log.Catalogue,
+  ocr : Ocr.OcrIndex,
   sessions : List Session
 }.
 
 Proj = Record {
   route : Route,
   cat : Log.Catalogue,
+  ocr : Ocr.OcrIndex,
   operators : List String,
   pubkey : String,
   keyError : String,
@@ -220,6 +225,7 @@ initModel root operators cat = {
   root = root,
   operators = operators,
   cat = cat,
+  ocr = Ocr.loadIndex root,
   sessions = Nil
 }.
 
@@ -366,11 +372,13 @@ updateMsg : Int -> Session -> Msg -> Model -> (Model, List (Live.Cmd Msg)) .
 updateMsg sid s msg model = case msg of
     RouteTo url ->
       cat2 = case Log.loadCatalogue model.operators model.root of Ok c -> c | Err _ -> model.cat;
+      ocr2 = Ocr.loadIndex model.root;
       s2 = { s | route = parseRoute url, lastCopied = "", uploadError = "" };
-      (putSess s2 { model | cat = cat2 }, Nil)
+      (putSess s2 { model | cat = cat2, ocr = ocr2 }, Nil)
   | Reload ->
       cat2 = case Log.loadCatalogue model.operators model.root of Ok c -> c | Err _ -> model.cat;
-      ({ model | cat = cat2 }, Nil)
+      ocr2 = Ocr.loadIndex model.root;
+      ({ model | cat = cat2, ocr = ocr2 }, Nil)
   | RunSearch rawQ ->
       q = S.trim rawQ;
       target = if strlen q == 0 then "/" else "/search?q={Enc.url q}&sort=latest&page=1&per_page={defaultPerPage}";
@@ -471,6 +479,7 @@ project sid model =
   {
     route = s.route,
     cat = model.cat,
+    ocr = model.ocr,
     operators = model.operators,
     pubkey = s.pubkey,
     keyError = s.keyError,
@@ -595,18 +604,20 @@ mainContent p = case p.route of
       items = Log.publicFeedSorted p.cat sort seed;
       UI.vstack { UI.stack | gap = 4 } [
         uploadPanel p,
-        galleryView p.cat "Gallery" "" "/" "" sort page perPage seed items]
+        galleryView p.cat p.ocr O.None "Gallery" "" "/" "" sort page perPage seed items]
   | SearchRoute q sort page perPage seed ->
-      items = Search.searchCatalogue p.cat q sort seed;
-      sub = if strlen q > 0 then "Query: {q} · Filters: tag:, -tag:, user:, type:, width:>=, after:, before:, album:, orientation:, has:transparency"
-        else "Filters: tag:, -tag:, user:, type:, width:>=, after:, before:, album:, orientation:, has:transparency";
-      galleryView p.cat "Search" sub "/search" q sort page perPage seed items
+      items = Search.searchCatalogueWithOcr p.cat p.ocr q sort seed;
+      pq = Search.parseQuery q;
+      ocrTerm = L.head pq.textTerms;
+      sub = if strlen q > 0 then "Query: {q} · Filters: tag:, -tag:, user:, type:, width:>=, after:, before:, album:, orientation:, has:transparency, text:\"...\""
+        else "Filters: tag:, -tag:, user:, type:, width:>=, after:, before:, album:, orientation:, has:transparency, text:\"...\"";
+      galleryView p.cat p.ocr ocrTerm "Search" sub "/search" q sort page perPage seed items
   | TagRoute tag sort page perPage seed ->
       items = Log.tagFeedSorted p.cat tag sort seed;
-      galleryView p.cat "#{tag}" "Tagged with #{tag}" "/tag/{Enc.url tag}" "" sort page perPage seed items
+      galleryView p.cat p.ocr O.None "#{tag}" "Tagged with #{tag}" "/tag/{Enc.url tag}" "" sort page perPage seed items
   | HandleRoute handle sort page perPage seed -> (case Log.handleFeedSorted p.cat handle sort seed of
         O.None -> problemCard "404 Not Found" "No uploader @{handle} was found."
-      | O.Some items -> galleryView p.cat "@{handle}" "Uploads by @{handle}" "/@{handle}" "" sort page perPage seed items)
+      | O.Some items -> galleryView p.cat p.ocr O.None "@{handle}" "Uploads by @{handle}" "/@{handle}" "" sort page perPage seed items)
   | ImageRoute id optRev vp -> imageView p id optRev vp
   | AlbumRoute id -> albumView p id
   | NotFoundRoute path -> problemCard "404 Not Found" "No page exists at {path}.".
@@ -638,8 +649,8 @@ perPageLink basePath q sort n current seed =
   tone = if n == current then UI.Accent else UI.Muted;
   UI.link { UI.txt | size = UI.Tag, tone = tone } (buildQueryUrl basePath q sort 1 n seed) (str n).
 
-galleryView : Log.Catalogue -> String -> String -> String -> String -> String -> Int -> Int -> String -> List Log.FeedItem -> G.Node .
-galleryView cat heading subtitle basePath q sort page perPage seed items =
+galleryView : Log.Catalogue -> Ocr.OcrIndex -> O.Option String -> String -> String -> String -> String -> String -> Int -> Int -> String -> List Log.FeedItem -> G.Node .
+galleryView cat ocr ocrTerm heading subtitle basePath q sort page perPage seed items =
   total = L.length items;
   pages = if total == 0 then 1 else (total + perPage - 1) / perPage;
   curPage = clampRange 1 pages page;
@@ -656,18 +667,30 @@ galleryView cat heading subtitle basePath q sort page perPage seed items =
       UI.card UI.panel [
         UI.label { UI.txt | size = UI.Body, tone = UI.Muted } "No matching public items."]
     else
-      UI.hstack { UI.stack | gap = 4, wrap = True, align = UI.Start } (L.map (feedCard cat) slice),
+      UI.hstack { UI.stack | gap = 4, wrap = True, align = UI.Start } (L.map (feedCardWithOcr cat ocr ocrTerm) slice),
     pagerBar basePath q sort curPage perPage pages seed].
 
 feedCard : Log.Catalogue -> Log.FeedItem -> G.Node .
-feedCard cat item = case item of
+feedCard cat item = feedCardWithOcr cat (Ocr.emptyIndex Unit) O.None item.
+
+feedCardWithOcr : Log.Catalogue -> Ocr.OcrIndex -> O.Option String -> Log.FeedItem -> G.Node .
+feedCardWithOcr cat ocr ocrTerm item = case item of
     Log.FeedImage entry ->
       rev = entry.latest;
+      href = case ocrTerm of
+          O.Some term -> "/i/{entry.id}?highlight={Enc.url term}"
+        | O.None -> "/i/{entry.id}";
+      ocrSnippet = case ocrTerm of
+          O.None -> ""
+        | O.Some term -> (case Ocr.getEntry ocr rev.full.hash of
+            O.Some oe -> Ocr.snippet oe term
+          | O.None -> "");
       UI.keyed "img-{entry.id}" (
         UI.cardWith { UI.panel | gap = 2, pad = 3 } [G.utilities [G.Width (G.Px 260)]] [
-          UI.linkBox { UI.stack | gap = 2 } "/i/{entry.id}" [
+          UI.linkBox { UI.stack | gap = 2 } href [
             thumbFrame "/o/{rev.thumb.hash}" rev.title rev.thumb.width rev.thumb.height,
             UI.label { UI.txt | size = UI.Strong, wrap = False } (if strlen rev.title > 0 then rev.title else entry.id),
+            if strlen ocrSnippet > 0 then UI.label { UI.txt | size = UI.Caption, tone = UI.Accent } "OCR: {ocrSnippet}" else UI.none Unit,
             UI.hstack { UI.stack | justify = UI.Between, align = UI.Center, gap = 2 } [
               UI.label { UI.txt | size = UI.Caption, tone = UI.Muted } "{rev.width}×{rev.height}",
               UI.badge UI.Muted rev.ext]]])
@@ -756,16 +779,35 @@ viewerToolbar rev sharePath vp =
       UI.element "span" [Viewer.readoutAttr, G.utilities [G.Padding (G.Px 4)]] [
         UI.label { UI.txt | size = UI.Caption, tone = UI.Muted } "{rev.width}×{rev.height} · fit"]]].
 
-panZoomStage : Log.ImageRev -> String -> ViewerParams -> G.Node .
-panZoomStage rev titleText vp =
+ocrBoxOverlay : Ocr.OcrBox -> G.Node .
+ocrBoxOverlay b =
+  UI.element "div" [
+    G.Att "data-ocr-box" b.text,
+    G.Att "title" b.text,
+    G.utilities [
+      G.Position G.Absolute, G.Left (G.Px b.x), G.Top (G.Px b.y),
+      G.Width (G.Px b.w), G.Height (G.Px b.h),
+      G.BorderStyle G.SolidBorder, G.BorderWidth (G.Px 2),
+      G.BorderColour (G.Rgb 250 204 21),
+      G.Background (G.Rgb 250 204 21),
+      G.Opacity 30,
+      G.ZIndex 3]] Nil.
+
+panZoomStage : Ocr.OcrIndex -> Log.ImageRev -> String -> ViewerParams -> G.Node .
+panZoomStage ocr rev titleText vp =
   stageProps = L.append (Viewer.stageAttrs rev.id rev.rev rev.width rev.height vp.x vp.y vp.zoom) [
     G.utilities [
       G.Position G.Relative, G.Width (G.Pct 100), G.Height (G.Vh 74),
       G.Overflow G.OverflowHidden, G.Background (G.Rgb 14 16 20),
       G.Radius (G.Px 8), G.Cursor G.PointerCursor]];
+  boxes = case vp.highlight of
+      O.None -> Nil
+    | O.Some term -> (case Ocr.getEntry ocr rev.full.hash of
+        O.Some oe -> Ocr.matchingBoxes oe term
+      | O.None -> Nil);
+  imgNode = Media.image { Media.still | src = "/o/{rev.full.hash}", alt = titleText, width = rev.width, height = rev.height, fit = G.Contain, lazy = False } Nil;
   UI.element "div" stageProps [
-    UI.element "div" [Viewer.canvasAttr, G.utilities [G.Position G.Absolute, G.Top (G.Px 0), G.Left (G.Px 0)]] [
-      Media.image { Media.still | src = "/o/{rev.full.hash}", alt = titleText, width = rev.width, height = rev.height, fit = G.Contain, lazy = False } Nil]].
+    UI.element "div" [Viewer.canvasAttr, G.utilities [G.Position G.Absolute, G.Top (G.Px 0), G.Left (G.Px 0)]] (imgNode :: L.map ocrBoxOverlay boxes)].
 
 compareStage : Log.ImageEntry -> Log.ImageRev -> Log.ImageRev -> String -> G.Node .
 compareStage entry rev other titleText =
@@ -818,7 +860,7 @@ imageView p id optRev vp =
               O.Some other -> compareStage entry rev other titleText
             | O.None -> UI.vstack { UI.stack | gap = 3 } [
                 viewerToolbar rev sharePath vp,
-                panZoomStage rev titleText vp];
+                panZoomStage p.ocr rev titleText vp];
           UI.vstack { UI.stack | gap = 4, fill = UI.Broad } [
             UI.hstack { UI.stack | justify = UI.Between, align = UI.Center, wrap = True, gap = 2 } [
               UI.hstack { UI.stack | gap = 3, align = UI.Center } [
