@@ -26,3 +26,9 @@ The native build uses FP-RISC 0.23.0. Run `fpr test`, then `fpr build src/main.f
 - Exercise the actual browser signing flow with a single image and a multi-image album. Check interrupted signing, quota boundaries, multiple accounts and cleanup of abandoned uploads. Review registration rate limits and consistent proof-of-work enforcement across entry points.
 - Test process termination during a write and document the measured recovery time. Verify the offline backup procedure against a representative catalogue.
 - Provision operator configuration and Tesseract on the mini. Stage privately, exercise real launchd rollback, and check OCR against an actual image. Validate the nginx template on Linode and verify HTTPS and WebSocket routing before launch.
+
+## Private loopback staging, 12 December 2026
+
+Safari registered a probation account. Its first PNG upload exposed an eXIf chunk in the canvas output. After removing whole eXIf chunks before hashing, the same file opened in the viewer. A second upload created an album containing two PNGs. The unlisted submissions stayed out of the public gallery.
+
+Tesseract indexed one synthetic public test entry. Safari returned the expected OCR snippet and highlight link for `text:orange`. The local store verified six objects and six signed records. The six FP-RISC suites and the loopback readiness test passed on the updated build. Mac mini staging, nginx and public TLS remain pending.

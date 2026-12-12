@@ -93,6 +93,25 @@ jsToBlob u = JS.Define "canvasBlob" ["cv", "mime", "q"] [
       JS.If (n "b") [JS.Do (call (n "res") [n "b"])] [JS.Do (call (n "rej") [JS.New (n "Error") [t "canvas encode failed"]])]],
       n "mime", n "q"]]])].
 
+# Safari can add eXIf even to a new canvas. Remove complete PNG chunks
+# before hashing. The length and CRC belong to each individual chunk.
+jsStripPngExif u = JS.Define "stripPngExif" ["buffer"] [
+  JS.Const "data" (JS.New (n "DataView") [n "buffer"]),
+  JS.Const "bytes" (JS.New (n "Uint8Array") [n "buffer"]),
+  JS.Let "offset" (JS.Number 8),
+  JS.Let "kept" (JS.Number 8),
+  JS.While (bin JS.Less (n "offset") (f (n "buffer") "byteLength")) [
+    JS.Const "end" (bin JS.Add (bin JS.Add (n "offset") (JS.Number 12)) (m (n "data") "getUint32" [n "offset"])),
+    JS.If (bin JS.Greater (n "end") (f (n "buffer") "byteLength"))
+      [JS.Throw (JS.New (n "Error") [t "Truncated canvas PNG"])] [],
+    JS.Const "kind" (m (n "data") "getUint32" [bin JS.Add (n "offset") (JS.Number 4)]),
+    JS.If (bin JS.NotEqual (n "kind") (JS.Number 1700284774)) [
+      doM (n "bytes") "copyWithin" [n "kept", n "offset", n "end"],
+      JS.Assign (n "kept") (bin JS.Add (n "kept") (bin JS.Subtract (n "end") (n "offset")))] [],
+    JS.Assign (n "offset") (n "end")],
+  ret (JS.Choose (bin JS.Equal (n "kept") (n "offset")) (n "buffer")
+    (m (n "buffer") "slice" [JS.Number 0, n "kept"]))].
+
 jsRenderVariant u = JS.AsyncDefine "renderVariant" ["bmp", "maxEdge", "mime"] [
   JS.Const "sw" (f (n "bmp") "width"),
   JS.Const "sh" (f (n "bmp") "height"),
@@ -106,7 +125,9 @@ jsRenderVariant u = JS.AsyncDefine "renderVariant" ["bmp", "maxEdge", "mime"] [
   JS.Const "ctx" (m (n "cv") "getContext" [t "2d"]),
   doM (n "ctx") "drawImage" [n "bmp", JS.Number 0, JS.Number 0, n "tw", n "th"],
   JS.Const "blob" (aw (call (n "canvasBlob") [n "cv", n "mime", JS.Real "0.92"])),
-  JS.Const "buf" (aw (m (n "blob") "arrayBuffer" [])),
+  JS.Const "encoded" (aw (m (n "blob") "arrayBuffer" [])),
+  JS.Const "buf" (JS.Choose (bin JS.Equal (f (n "blob") "type") (t "image/png"))
+    (call (n "stripPngExif") [n "encoded"]) (n "encoded")),
   JS.Const "hash" (aw (call (n "sha256Hex") [n "buf"])),
   ret (JS.Object [
     ("hash", n "hash"),
@@ -256,5 +277,5 @@ engineNodes u = [
   JS.Let "pending" JS.Null,
   JS.Let "busy" (JS.Boolean False),
   jsTell u, jsHex u, jsSha256 u, jsOutMime u, jsExtFor u, jsToBlob u,
-  jsRenderVariant u, jsMetaOf u, jsPrepareOne u, jsUploadFiles u,
+  jsStripPngExif u, jsRenderVariant u, jsMetaOf u, jsPrepareOne u, jsUploadFiles u,
   jsOrders u, jsPaste u, jsDragOver u, jsDrop u, jsInput u].
