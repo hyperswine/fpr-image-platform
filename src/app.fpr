@@ -610,7 +610,7 @@ headerBar p =
       UI.button { UI.btn | kind = UI.Plain, size = UI.Caption } [G.Att "data-search-action" "", G.sendWith @Msg RunSearch @Client.q] "Search"],
     UI.hstack { UI.stack | align = UI.Center, gap = 3, wrap = True } [
       UI.button { UI.btn | kind = (if p.diagnostics then UI.Primary else UI.Quiet), size = UI.Caption }
-        [G.send @Msg ToggleDiagnostics, G.Att "aria-pressed" (if p.diagnostics then "true" else "false")] "Diagnostics",
+        [G.send @Msg ToggleDiagnostics, G.Att "data-toggle-diagnostics" "", G.Att "aria-pressed" (if p.diagnostics then "true" else "false")] "Diagnostics",
       keyStatusPill p,
       UI.label { UI.txt | size = UI.Caption, tone = UI.Faint } "{p.cat.recordCount} records"]].
 
