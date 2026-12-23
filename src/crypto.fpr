@@ -63,16 +63,16 @@ base =
   { x = x, y = y, z = 1, t = md (x * y) }.
 
 littleEndian : String -> Int .
-littleEndian bytes = leGo bytes (strlen bytes) 0.
+littleEndian bytes = leGo bytes (String.len bytes) 0.
 leGo : String -> (n : Int | measure n) -> Int -> Int .
-leGo bytes n acc = if n <= 0 then acc else leGo bytes (n - 1) (acc * 256 + charAt bytes (n - 1)).
+leGo bytes n acc = if n <= 0 then acc else leGo bytes (n - 1) (acc * 256 + String.at bytes (n - 1)).
 
 encodeLE : Int -> Int -> String .
 encodeLE val len = strJoin "" (encodeLEGo val len Nil).
 encodeLEGo : Int -> (n : Int | measure n) -> List String -> List String .
 encodeLEGo val n acc =
   if n <= 0 then L.reverse acc
-  else encodeLEGo (BITSHIFTR val 8) (n - 1) (chr (band val 255) :: acc).
+  else encodeLEGo (BITSHIFTR val 8) (n - 1) (String.fromCode (band val 255) :: acc).
 
 encodePoint : Point -> String .
 encodePoint pt =
@@ -85,10 +85,10 @@ encodePoint pt =
 # Clamp the lower 32 bytes of SHA-512(seed) per RFC 8032 Section 5.1.5
 clampScalar : String -> Int .
 clampScalar h32 =
-  b0 = band (charAt h32 0) 248;
-  b31 = bor (band (charAt h32 31) 127) 64;
-  mid = substr h32 1 30;
-  clamped = strJoin "" [chr b0, mid, chr b31];
+  b0 = band (String.at h32 0) 248;
+  b31 = bor (band (String.at h32 31) 127) 64;
+  mid = String.sub h32 1 30;
+  clamped = strJoin "" [String.fromCode b0, mid, String.fromCode b31];
   littleEndian clamped.
 
 # Read 32 cryptographically random bytes from /dev/urandom
@@ -97,32 +97,32 @@ generateSeed _ =
   case F.withOpen "/dev/urandom" "r" (fn s -> ST.read 32 s) of
     Err why -> Err "crypto: cannot read /dev/urandom: {why}"
   | Ok bytes ->
-      if strlen bytes == 32 then Ok bytes
-      else Err "crypto: short read from /dev/urandom ({strlen bytes} bytes)".
+      if String.len bytes == 32 then Ok bytes
+      else Err "crypto: short read from /dev/urandom ({String.len bytes} bytes)".
 
 # Derive the 32-byte Ed25519 public key from a 32-byte seed.
 publicKey : String -> Result String String .
 publicKey seed =
-  if strlen seed != 32 then Err "crypto: seed must be 32 bytes"
+  if String.len seed != 32 then Err "crypto: seed must be 32 bytes"
   else
     h = Sha.sha512Bytes seed;
-    s = clampScalar (substr h 0 32);
+    s = clampScalar (String.sub h 0 32);
     Ok (encodePoint (times s base)).
 
 # Sign a message with a 32-byte Ed25519 seed, returning the 64-byte signature.
 sign : String -> String -> Result String String .
 sign seed message =
-  if strlen seed != 32 then Err "crypto: seed must be 32 bytes"
+  if String.len seed != 32 then Err "crypto: seed must be 32 bytes"
   else
     h = Sha.sha512Bytes seed;
-    s = clampScalar (substr h 0 32);
-    prefix = substr h 32 32;
+    s = clampScalar (String.sub h 0 32);
+    prefix = String.sub h 32 32;
     pub = encodePoint (times s base);
-    r = littleEndian (Sha.sha512Bytes (strcat prefix message)) % order;
+    r = littleEndian (Sha.sha512Bytes (String.cat prefix message)) % order;
     rBytes = encodePoint (times r base);
     k = littleEndian (Sha.sha512Bytes (strJoin "" [rBytes, pub, message])) % order;
     sigS = (r + k * s) % order;
-    Ok (strcat rBytes (encodeLE sigS 32)).
+    Ok (String.cat rBytes (encodeLE sigS 32)).
 
 verify : String -> String -> String -> Bool .
 verify pub message sig = Ed.verify pub message sig.
@@ -134,17 +134,17 @@ validKey pub = Ed.validKey pub.
 seedFromHex : String -> Result String String .
 seedFromHex hexStr = case Enc.fromHex hexStr of
     Err why -> Err why
-  | Ok b -> if strlen b == 32 then Ok b else Err "crypto: seed must be 32 bytes (64 hex chars)".
+  | Ok b -> if String.len b == 32 then Ok b else Err "crypto: seed must be 32 bytes (64 hex chars)".
 
 pubFromHex : String -> Result String String .
 pubFromHex hexStr = case Enc.fromHex hexStr of
     Err why -> Err why
-  | Ok b -> if strlen b == 32 and Ed.validKey b then Ok b else Err "crypto: invalid Ed25519 public key".
+  | Ok b -> if String.len b == 32 and Ed.validKey b then Ok b else Err "crypto: invalid Ed25519 public key".
 
 sigFromHex : String -> Result String String .
 sigFromHex hexStr = case Enc.fromHex hexStr of
     Err why -> Err why
-  | Ok b -> if strlen b == 64 then Ok b else Err "crypto: signature must be 64 bytes (128 hex chars)".
+  | Ok b -> if String.len b == 64 then Ok b else Err "crypto: signature must be 64 bytes (128 hex chars)".
 
 verifyHex : String -> String -> String -> Bool .
 verifyHex pubHex message sigHex =

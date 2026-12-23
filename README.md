@@ -32,7 +32,7 @@ For an owner-approved publication without access to the original browser, the si
 
 ## Build & Test
 
-Using the `fpr` 0.23.0-dev toolchain:
+Using the `fpr` 0.24.0 toolchain:
 
 ```bash
 mkdir -p build

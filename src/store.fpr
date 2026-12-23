@@ -27,7 +27,7 @@ rootOf : Store -> String .
 rootOf s = case s of Store r -> r.
 
 validHash : String -> Bool .
-validHash h = strlen h == 64 and S.allChars isLowerHex h.
+validHash h = String.len h == 64 and S.allChars isLowerHex h.
 
 isLowerHex : Int -> Bool .
 isLowerHex c = (c >= 48 and c <= 57) or (c >= 97 and c <= 102).
@@ -103,7 +103,7 @@ checkMatch expect actual = case expect of
   | O.Some want -> if want == actual then Ok Unit else Err "hash mismatch: expected {want}, got {actual}".
 
 tempPath : Store -> String .
-tempPath s = P.join (P.join (rootOf s) "tmp") "put-{Sys.timeUs Unit}-{myself 0}.tmp".
+tempPath s = P.join (P.join (rootOf s) "tmp") "put-{Sys.timeUs Unit}-{myself Unit}.tmp".
 
 moveIntoPlace : Store -> String -> String -> Result String String .
 moveIntoPlace s h tmp =
@@ -133,7 +133,7 @@ pumpCopy src dst st =
     case ST.read 65536 src of
       Err why -> (False, (h, Err "read: {why}"))
     | Ok chunk ->
-        if strlen chunk == 0 then (False, (h, Ok (D.finish h)))
+        if String.len chunk == 0 then (False, (h, Ok (D.finish h)))
         else case ST.write chunk dst of
           Err why -> (False, (h, Err "write: {why}"))
         | Ok _ -> (True, (D.update chunk h, Ok "")));

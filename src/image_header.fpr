@@ -30,37 +30,37 @@ sniffMime head =
 
 isPngMagic : String -> Bool .
 isPngMagic b =
-  strlen b >= 8 and
-  charAt b 0 == 137 and charAt b 1 == 80 and charAt b 2 == 78 and charAt b 3 == 71 and
-  charAt b 4 == 13 and charAt b 5 == 10 and charAt b 6 == 26 and charAt b 7 == 10.
+  String.len b >= 8 and
+  String.at b 0 == 137 and String.at b 1 == 80 and String.at b 2 == 78 and String.at b 3 == 71 and
+  String.at b 4 == 13 and String.at b 5 == 10 and String.at b 6 == 26 and String.at b 7 == 10.
 
 isJpegMagic : String -> Bool .
 isJpegMagic b =
-  strlen b >= 3 and
-  charAt b 0 == 255 and charAt b 1 == 216 and charAt b 2 == 255.
+  String.len b >= 3 and
+  String.at b 0 == 255 and String.at b 1 == 216 and String.at b 2 == 255.
 
 isWebpMagic : String -> Bool .
 isWebpMagic b =
-  strlen b >= 12 and
-  substr b 0 4 == "RIFF" and substr b 8 4 == "WEBP".
+  String.len b >= 12 and
+  String.sub b 0 4 == "RIFF" and String.sub b 8 4 == "WEBP".
 
 # Big-endian and little-endian integer readers
 u16be : String -> Int -> Int .
-u16be b i = charAt b i * 256 + charAt b (i + 1).
+u16be b i = String.at b i * 256 + String.at b (i + 1).
 
 u32be : String -> Int -> Int .
 u32be b i =
-  ((charAt b i * 256 + charAt b (i + 1)) * 256 + charAt b (i + 2)) * 256 + charAt b (i + 3).
+  ((String.at b i * 256 + String.at b (i + 1)) * 256 + String.at b (i + 2)) * 256 + String.at b (i + 3).
 
 u16le : String -> Int -> Int .
-u16le b i = charAt b i + charAt b (i + 1) * 256.
+u16le b i = String.at b i + String.at b (i + 1) * 256.
 
 u24le : String -> Int -> Int .
-u24le b i = charAt b i + charAt b (i + 1) * 256 + charAt b (i + 2) * 65536.
+u24le b i = String.at b i + String.at b (i + 1) * 256 + String.at b (i + 2) * 65536.
 
 u32le : String -> Int -> Int .
 u32le b i =
-  charAt b i + charAt b (i + 1) * 256 + charAt b (i + 2) * 65536 + charAt b (i + 3) * 16777216.
+  String.at b i + String.at b (i + 1) * 256 + String.at b (i + 2) * 65536 + String.at b (i + 3) * 16777216.
 
 checkBounds : String -> String -> String -> Int -> Int -> Int -> Bool -> Result ImageInfo String .
 checkBounds fmt mime ext w h nbytes alpha =
@@ -73,7 +73,7 @@ checkBounds fmt mime ext w h nbytes alpha =
 # Validate raw image bytes (PNG, JPEG, or WebP).
 validate : String -> Result ImageInfo String .
 validate bytes =
-  n = strlen bytes;
+  n = String.len bytes;
   if n == 0 then Err "empty image"
   else if n > maxBytes then Err "image size {n} exceeds {maxBytes} byte limit"
   else if isPngMagic bytes then validatePng bytes n
@@ -90,12 +90,12 @@ validatePng b n =
   if n < 33 then Err "png: truncated header"
   else
     ihdrLen = u32be b 8;
-    ihdrType = substr b 12 4;
+    ihdrType = String.sub b 12 4;
     if ihdrType != "IHDR" or ihdrLen != 13 then Err "png: missing or malformed IHDR chunk"
     else
       w = u32be b 16;
       h = u32be b 20;
-      colorType = charAt b 25;
+      colorType = String.at b 25;
       hasAlpha = colorType == 4 or colorType == 6;
       case scanPngChunks b n 33 4096 hasAlpha of
         Err why -> Err why
@@ -108,7 +108,7 @@ scanPngChunks b n pos fuel alpha =
   else if pos + 12 > n then Err "png: truncated chunk header"
   else
     clen = u32be b pos;
-    ctype = substr b (pos + 4) 4;
+    ctype = String.sub b (pos + 4) 4;
     nextPos = pos + 12 + clen;
     if clen < 0 or nextPos > n then Err "png: chunk {ctype} overflows file"
     else if ctype == "eXIf" then Err "png: EXIF metadata chunk is not allowed (strip metadata before upload)"
@@ -132,13 +132,13 @@ scanJpeg b n pos fuel w h =
   else if pos + 1 >= n then
     if w > 0 and h > 0 then checkBounds "jpeg" "image/jpeg" "jpg" w h n False
     else Err "jpeg: missing SOF frame header"
-  else if charAt b pos != 255 then Err "jpeg: expected marker prefix 0xFF at offset {pos}"
+  else if String.at b pos != 255 then Err "jpeg: expected marker prefix 0xFF at offset {pos}"
   else
     # skip fill 0xFF bytes
     mpos = skipFF b n (pos + 1) 64;
     if mpos >= n then Err "jpeg: truncated marker"
     else
-      marker = charAt b mpos;
+      marker = String.at b mpos;
       if marker == 217 or marker == 218 then
         # EOI (D9) or SOS (DA): stop scanning metadata/frame headers
         if w > 0 and h > 0 then checkBounds "jpeg" "image/jpeg" "jpg" w h n False
@@ -152,7 +152,7 @@ scanJpeg b n pos fuel w h =
         segStart = mpos + 3;
         nextPos = mpos + 1 + segLen;
         if segLen < 2 or nextPos > n then Err "jpeg: segment length overflows file"
-        else if marker == 225 and segLen >= 8 and substr b segStart 6 == "Exif\0\0" then
+        else if marker == 225 and segLen >= 8 and String.sub b segStart 6 == "Exif\0\0" then
           Err "jpeg: EXIF metadata segment is not allowed (strip metadata before upload)"
         else if isSofMarker marker then
           if segLen < 8 then Err "jpeg: truncated SOF segment"
@@ -166,7 +166,7 @@ skipFF : String -> Int -> Int -> (fuel : Int | measure fuel) -> Int .
 skipFF b n pos fuel =
   if fuel <= 0 then pos
   else if pos >= n then pos
-  else if charAt b pos == 255 then skipFF b n (pos + 1) (fuel - 1)
+  else if String.at b pos == 255 then skipFF b n (pos + 1) (fuel - 1)
   else pos.
 
 isSofMarker : Int -> Bool .
@@ -190,12 +190,12 @@ validateWebp b n =
 scanWebpChunks : String -> Int -> Int -> (fuel : Int | measure fuel) -> Int -> Int -> Bool -> Result ImageInfo String .
 scanWebpChunks b limit pos fuel w h alpha =
   if pos >= limit then
-    if w > 0 and h > 0 then checkBounds "webp" "image/webp" "webp" w h (strlen b) alpha
+    if w > 0 and h > 0 then checkBounds "webp" "image/webp" "webp" w h (String.len b) alpha
     else Err "webp: missing VP8/VP8L/VP8X header"
   else if fuel <= 0 then Err "webp: too many chunks"
   else if pos + 8 > limit then Err "webp: truncated chunk header"
   else
-    fourcc = substr b pos 4;
+    fourcc = String.sub b pos 4;
     csize = u32le b (pos + 4);
     dataStart = pos + 8;
     padded = csize + (if band csize 1 == 1 then 1 else 0);
@@ -205,7 +205,7 @@ scanWebpChunks b limit pos fuel w h alpha =
     else if fourcc == "VP8X" then
       if csize < 10 then Err "webp: truncated VP8X chunk"
       else
-        flags = charAt b dataStart;
+        flags = String.at b dataStart;
         if band flags 8 != 0 then Err "webp: VP8X EXIF flag is set (strip metadata before upload)"
         else
           nw = u24le b (dataStart + 4) + 1;
@@ -214,7 +214,7 @@ scanWebpChunks b limit pos fuel w h alpha =
           scanWebpChunks b limit nextPos (fuel - 1) nw nh (alpha or hasA)
     else if fourcc == "VP8 " and w == 0 then
       if csize < 10 then Err "webp: truncated VP8 chunk"
-      else if charAt b (dataStart + 3) != 157 or charAt b (dataStart + 4) != 1 or charAt b (dataStart + 5) != 42 then
+      else if String.at b (dataStart + 3) != 157 or String.at b (dataStart + 4) != 1 or String.at b (dataStart + 5) != 42 then
         Err "webp: invalid VP8 frame start code"
       else
         nw = band (u16le b (dataStart + 6)) 16383;
@@ -222,7 +222,7 @@ scanWebpChunks b limit pos fuel w h alpha =
         scanWebpChunks b limit nextPos (fuel - 1) nw nh alpha
     else if fourcc == "VP8L" and w == 0 then
       if csize < 5 then Err "webp: truncated VP8L chunk"
-      else if charAt b dataStart != 47 then Err "webp: invalid VP8L signature byte"
+      else if String.at b dataStart != 47 then Err "webp: invalid VP8L signature byte"
       else
         bits = u32le b (dataStart + 1);
         nw = band bits 16383 + 1;

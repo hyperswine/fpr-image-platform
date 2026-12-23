@@ -11,6 +11,7 @@
 #   /tag/<tag>            tag-filtered public gallery
 #   /@<handle>            uploader profile gallery
 
+profile extbase.
 Log = use "log".
 Crypto = use "crypto".
 Ocr = use "ocr".
@@ -25,6 +26,7 @@ Viewer = use "viewer".
 Keys = use "std/signkey".
 Live = use "std/live".
 LJ = use "std/livejs".
+Mvu = use "std/mvu".
 UI = use "std/ui".
 G = use "std/view".
 Media = use "std/media".
@@ -86,7 +88,7 @@ parseRoute url =
   else if S.startsWith "/tag/" path then
     rawTag = S.dropLeft 5 path;
     tag = case Enc.fromUrl rawTag of Ok t -> t | Err _ -> rawTag;
-    if strlen tag > 0 then TagRoute tag sort page perPage seed else NotFoundRoute path
+    if String.len tag > 0 then TagRoute tag sort page perPage seed else NotFoundRoute path
   else if S.startsWith "/@" path then
     handle = S.dropLeft 2 path;
     if Log.validHandle handle then HandleRoute handle sort page perPage seed else NotFoundRoute path
@@ -121,12 +123,12 @@ parseImageRoute rest params =
 
 paramOr : String -> String -> List (String, String) -> String .
 paramOr name fallback params = case L.find (fn p -> case p of (k, _) -> k == name) params of
-    O.Some (_, v) -> if strlen v == 0 then fallback else v
+    O.Some (_, v) -> if String.len v == 0 then fallback else v
   | O.None -> fallback.
 
 paramOptStr : String -> List (String, String) -> O.Option String .
 paramOptStr name params = case L.find (fn p -> case p of (k, _) -> k == name) params of
-    O.Some (_, v) -> if strlen (S.trim v) == 0 then O.None else O.Some (S.trim v)
+    O.Some (_, v) -> if String.len (S.trim v) == 0 then O.None else O.Some (S.trim v)
   | O.None -> O.None.
 
 paramOptInt : String -> List (String, String) -> O.Option Int .
@@ -152,7 +154,7 @@ clampRange lo hi n = if n < lo then lo else if n > hi then hi else n.
 
 buildQueryUrl : String -> String -> String -> Int -> Int -> String -> String .
 buildQueryUrl basePath q sort page perPage seed =
-  qPart = if strlen q > 0 then "q={Enc.url q}&" else "";
+  qPart = if String.len q > 0 then "q={Enc.url q}&" else "";
   seedPart = if sort == "random" then "&seed={Enc.url seed}" else "";
   "{basePath}?{qPart}sort={sort}&page={page}&per_page={perPage}{seedPart}".
 
@@ -267,7 +269,7 @@ defaultSession sid = {
 
 canTombstone : List String -> String -> String -> Bool .
 canTombstone operators pub ownerPub =
-  strlen pub == 64 and (pub == ownerPub or L.member pub operators).
+  String.len pub == 64 and (pub == ownerPub or L.member pub operators).
 
 # ---- upload manifest parsing & record building -------------------------------
 
@@ -289,7 +291,7 @@ parseOptVariantJson key v = case J.field key v of
 stripExt : String -> String .
 stripExt name =
   trimmed = S.trim name;
-  if strlen trimmed == 0 then "Screenshot"
+  if String.len trimmed == 0 then "Screenshot"
   else case S.indexOf "." trimmed of
     O.Some i -> if i > 0 then S.left i trimmed else trimmed
   | O.None -> trimmed.
@@ -342,7 +344,7 @@ buildBatchGo pubkey vis sid idx vs acc = case vs of
 
 buildPublishQueue : String -> String -> Int -> String -> Result (List Log.RecordKind, String) String .
 buildPublishQueue pubkey visibility sid manifestJson =
-  if strlen pubkey != 64 then Err "no Ed25519 key available for signing"
+  if String.len pubkey != 64 then Err "no Ed25519 key available for signing"
   else case J.parse manifestJson of
     Err why -> Err "invalid upload manifest: {why}"
   | Ok v -> (case J.field "batch" v of
@@ -408,14 +410,14 @@ updateMsg sid s msg model = case msg of
   | ToggleDiagnostics -> (putSess { s | diagnostics = not s.diagnostics } model, Nil)
   | RunSearch rawQ ->
       q = S.trim rawQ;
-      target = if strlen q == 0 then "/" else "/search?q={Enc.url q}&sort=latest&page=1&per_page={defaultPerPage}";
+      target = if String.len q == 0 then "/" else "/search?q={Enc.url q}&sort=latest&page=1&per_page={defaultPerPage}";
       s2 = { s | route = parseRoute target, screenUrl = target, lastCopied = "" };
       (putSess s2 model, [Live.Navigate sid target])
   | KeyFound pub ->
       s2 = { s | libraryOpen = False, pending = NoPending, pubkey = pub, keyError = "" };
       (putSess s2 model, [Live.Emit sid "uploader" (Up.order (Up.SetPubkey pub))])
   | ShowUploads ->
-      if strlen s.pubkey != 64 or s.pending != NoPending then (model, Nil)
+      if String.len s.pubkey != 64 or s.pending != NoPending then (model, Nil)
       else (case Crypto.generateSeed Unit of
           Err _ -> (putSess { s | keyError = "Could not start verification. Try again." } model, Nil)
         | Ok randomBytes ->
@@ -433,7 +435,7 @@ updateMsg sid s msg model = case msg of
       (putSess { s | libraryOpen = False, keyError = "", pending = NoPending } model, [Live.Emit sid "signkey" (Keys.order Keys.Forget)])
   | RequestRegister rawHandle ->
       handle = S.toLower (S.trim rawHandle);
-      if strlen s.pubkey != 64 then
+      if String.len s.pubkey != 64 then
         (putSess { s | keyError = "Create an Ed25519 key before registering a handle." } model, Nil)
       else if not (Log.validHandle handle) then
         (putSess { s | keyError = "Handle must be 3-24 lowercase letters, digits, or hyphens." } model, Nil)
@@ -483,7 +485,7 @@ updateMsg sid s msg model = case msg of
               s2 = { s | pending = PendingQueue queue "/" Nil, uploadStatus = "Publishing album…", uploadError = "", keyError = "" };
               (putSess s2 model, [Live.Emit sid "signkey" (Keys.order (Keys.Sign (Log.signingMessage first)))]))
   | RequestTombstone kind targetId ->
-      if strlen s.pubkey != 64 then
+      if String.len s.pubkey != 64 then
         (putSess { s | keyError = "Create or import an Ed25519 key to delete items." } model, Nil)
       else
         rec = Log.RecTombstone {
@@ -506,7 +508,7 @@ handleSigned : Int -> Session -> String -> String -> Model -> (Model, List (Live
 handleSigned sid s pub sig model = case s.pending of
     NoPending -> (model, Nil)
   | PendingLibrary challenge ->
-      verified = pub == s.pubkey and Crypto.verifyHex pub (strcat Log.signkeyPrefix challenge) sig;
+      verified = pub == s.pubkey and Crypto.verifyHex pub (String.cat Log.signkeyPrefix challenge) sig;
       why = if verified then "" else "Could not verify ownership. Try again with the key used to upload.";
       (putSess { s | pending = NoPending, libraryOpen = verified, keyError = why } model, Nil)
   | PendingUpload batch ->
@@ -523,7 +525,7 @@ handleSigned sid s pub sig model = case s.pending of
             (putSess { s | uploadStatus = "", uploadError = "Commit refused: {why}", keyError = why, pending = NoPending } model, Nil)
         | Ok cat2 ->
             done = { s | uploadStatus = "", uploadError = "", keyError = "", pending = NoPending };
-            if strlen destUrl > 0 then
+            if String.len destUrl > 0 then
               (putSess { done | route = parseRoute destUrl, screenUrl = destUrl, lastCopied = "" } { model | cat = cat2, verified = O.None }, [Live.Navigate sid destUrl])
             else (putSess done { model | cat = cat2, verified = O.None }, Nil)).
 
@@ -574,7 +576,7 @@ pageStatus p = case p.route of
 pageTitle : Proj -> String .
 pageTitle p = case p.route of
     GalleryRoute _ _ _ _ -> "Gallery — image.cswine.cloud"
-  | SearchRoute q _ _ _ _ -> if strlen q > 0 then "Search: {q} — image.cswine.cloud" else "Search — image.cswine.cloud"
+  | SearchRoute q _ _ _ _ -> if String.len q > 0 then "Search: {q} — image.cswine.cloud" else "Search — image.cswine.cloud"
   | TagRoute tag _ _ _ _ -> "#{tag} — image.cswine.cloud"
   | HandleRoute handle _ _ _ _ -> "@{handle} — image.cswine.cloud"
   | ImageRoute id _ _ ->
@@ -616,7 +618,7 @@ headerBar p =
 
 keyStatusPill : Proj -> G.Node .
 keyStatusPill p =
-  if strlen p.pubkey == 64 then
+  if String.len p.pubkey == 64 then
     tier = Log.trustTier p.operators p.cat p.pubkey;
     UI.hstack { UI.stack | align = UI.Center, gap = 2, wrap = True } [
       UI.badge UI.Accent "{Log.handleForPubkey p.cat p.pubkey} · {tier}",
@@ -630,7 +632,7 @@ keyStatusPill p =
 
 uploadPanel : Proj -> G.Node .
 uploadPanel p =
-  hasKey = strlen p.pubkey == 64;
+  hasKey = String.len p.pubkey == 64;
   tier = Log.trustTier p.operators p.cat p.pubkey;
   canUp = Log.canUploadKey p.operators p.cat p.pubkey;
   (probCount, _) = Log.probationUsage p.cat p.pubkey;
@@ -663,13 +665,13 @@ uploadPanel p =
     UI.element "div" [G.own "local-upload", G.Att "data-upload-progress" "", G.Att "hidden" "", G.Att "role" "status"] [
       UI.element "progress" [G.Att "aria-label" "Uploading"] Nil,
       UI.element "span" Nil Nil],
-    if strlen p.uploadStatus > 0 then UI.badge UI.Accent p.uploadStatus else UI.none Unit,
-    if strlen p.uploadError > 0 then UI.label { UI.txt | size = UI.Caption, tone = UI.Danger } p.uploadError else UI.none Unit,
-    if strlen p.keyError > 0 then UI.label { UI.txt | size = UI.Caption, tone = UI.Danger } p.keyError else UI.none Unit].
+    if String.len p.uploadStatus > 0 then UI.badge UI.Accent p.uploadStatus else UI.none Unit,
+    if String.len p.uploadError > 0 then UI.label { UI.txt | size = UI.Caption, tone = UI.Danger } p.uploadError else UI.none Unit,
+    if String.len p.keyError > 0 then UI.label { UI.txt | size = UI.Caption, tone = UI.Danger } p.keyError else UI.none Unit].
 
 myUploads : Proj -> G.Node .
 myUploads p =
-  if strlen p.pubkey != 64 then UI.none Unit
+  if String.len p.pubkey != 64 then UI.none Unit
   else if not p.libraryOpen then
     UI.button { UI.btn | kind = UI.Plain } [G.send @Msg ShowUploads] "My unlisted uploads"
   else
@@ -692,7 +694,7 @@ mainContent p = case p.route of
       items = Search.searchCatalogueWithOcr p.cat p.ocr q sort seed;
       pq = Search.parseQuery q;
       ocrTerm = L.head pq.textTerms;
-      sub = if strlen q > 0 then "Query: {q} · Filters: tag:, -tag:, user:, type:, width:>=, after:, before:, album:, orientation:, has:transparency, text:\"...\""
+      sub = if String.len q > 0 then "Query: {q} · Filters: tag:, -tag:, user:, type:, width:>=, after:, before:, album:, orientation:, has:transparency, text:\"...\""
         else "Filters: tag:, -tag:, user:, type:, width:>=, after:, before:, album:, orientation:, has:transparency, text:\"...\"";
       galleryView p.cat p.ocr ocrTerm "Search" sub "/search" q sort page perPage seed items
   | TagRoute tag sort page perPage seed ->
@@ -743,7 +745,7 @@ galleryView cat ocr ocrTerm heading subtitle basePath q sort page perPage seed i
     UI.hstack { UI.stack | justify = UI.Between, align = UI.Baseline, wrap = True, gap = 2 } [
       UI.vstack { UI.stack | gap = 1 } [
         UI.label { UI.txt | size = UI.Heading } heading,
-        if strlen subtitle > 0 then UI.label { UI.txt | size = UI.Caption, tone = UI.Muted } subtitle else UI.none Unit],
+        if String.len subtitle > 0 then UI.label { UI.txt | size = UI.Caption, tone = UI.Muted } subtitle else UI.none Unit],
       UI.label { UI.txt | size = UI.Caption, tone = UI.Muted } "{total} item(s) · page {curPage} of {pages}"],
     sortBar basePath q sort perPage seed,
     if slice == Nil then
@@ -772,8 +774,8 @@ feedCardWithOcr cat ocr ocrTerm item = case item of
         UI.cardWith { UI.panel | gap = 2, pad = 3 } [G.utilities [G.Width (G.Px 260)]] [
           UI.linkBox { UI.stack | gap = 2 } href [
             thumbFrame "/o/{rev.thumb.hash}" rev.title rev.thumb.width rev.thumb.height,
-            UI.label { UI.txt | size = UI.Strong, wrap = False } (if strlen rev.title > 0 then rev.title else entry.id),
-            if strlen ocrSnippet > 0 then UI.label { UI.txt | size = UI.Caption, tone = UI.Accent } "OCR: {ocrSnippet}" else UI.none Unit,
+            UI.label { UI.txt | size = UI.Strong, wrap = False } (if String.len rev.title > 0 then rev.title else entry.id),
+            if String.len ocrSnippet > 0 then UI.label { UI.txt | size = UI.Caption, tone = UI.Accent } "OCR: {ocrSnippet}" else UI.none Unit,
             UI.hstack { UI.stack | justify = UI.Between, align = UI.Center, gap = 2 } [
               UI.label { UI.txt | size = UI.Caption, tone = UI.Muted } "{rev.width}×{rev.height}",
               UI.badge UI.Muted rev.ext]]])
@@ -786,7 +788,7 @@ feedCardWithOcr cat ocr ocrTerm item = case item of
         UI.cardWith { UI.panel | gap = 2, pad = 3 } [G.utilities [G.Width (G.Px 260)]] [
           UI.linkBox { UI.stack | gap = 2 } "/a/{alb.id}" [
             thumbNode,
-            UI.label { UI.txt | size = UI.Strong, wrap = False } (if strlen alb.title > 0 then alb.title else alb.id),
+            UI.label { UI.txt | size = UI.Strong, wrap = False } (if String.len alb.title > 0 then alb.title else alb.id),
             UI.hstack { UI.stack | justify = UI.Between, align = UI.Center, gap = 2 } [
               UI.label { UI.txt | size = UI.Caption, tone = UI.Muted } "Album",
               UI.badge UI.Accent "{L.length alb.items} images"]]]).
@@ -932,7 +934,7 @@ imageView p id optRev vp =
         O.None -> problemCard "404 Not Found" "Revision not found for image {id}."
       | O.Some rev ->
           author = Log.handleForPubkey cat rev.pubkey;
-          titleText = if strlen rev.title > 0 then rev.title else rev.id;
+          titleText = if String.len rev.title > 0 then rev.title else rev.id;
           directPath = "/f/{rev.id}.{rev.ext}";
           sharePath = case optRev of O.None -> "/i/{rev.id}" | O.Some r -> "/i/{rev.id}/v/{r}";
           (optPrevId, optNextId) = adjacentImages cat entry.id;
@@ -967,8 +969,8 @@ imageView p id optRev vp =
                     UI.button { UI.btn | kind = UI.Quiet, size = UI.Caption } (Clip.copyPath "Direct image URL" directPath) "Copy image URL",
                     UI.button { UI.btn | kind = UI.Quiet, size = UI.Caption } (Clip.copyMarkdown "Markdown" titleText directPath) "Copy Markdown",
                     UI.button { UI.btn | kind = UI.Quiet, size = UI.Caption } (Clip.copyHtml "HTML" titleText directPath) "Copy HTML",
-                    if strlen p.lastCopied > 0 then UI.badge UI.Accent "Copied: {p.lastCopied}" else UI.none Unit]],
-                if strlen rev.description > 0 then UI.label { UI.txt | size = UI.Body, tone = UI.Muted, pre = True } rev.description else UI.none Unit,
+                    if String.len p.lastCopied > 0 then UI.badge UI.Accent "Copied: {p.lastCopied}" else UI.none Unit]],
+                if String.len rev.description > 0 then UI.label { UI.txt | size = UI.Body, tone = UI.Muted, pre = True } rev.description else UI.none Unit,
                 UI.hstack { UI.stack | gap = 3, wrap = True, align = UI.Center } [
                   UI.label { UI.txt | size = UI.Caption, tone = UI.Muted } "{rev.width}×{rev.height} · {rev.mime} · {rev.full.bytes} bytes",
                   UI.label { UI.txt | size = UI.Caption, tone = UI.Faint } "by {author}"],
@@ -984,7 +986,7 @@ imageView p id optRev vp =
                   if canTombstone p.operators p.pubkey rev.pubkey then
                     UI.button { UI.btn | kind = UI.Destructive, size = UI.Caption } [G.send @Msg (RequestTombstone "image" rev.id)] "Delete (Tombstone)"
                   else UI.none Unit],
-                if strlen p.keyError > 0 then
+                if String.len p.keyError > 0 then
                   UI.label { UI.txt | size = UI.Caption, tone = UI.Danger } p.keyError
                 else UI.none Unit,
                 if L.length entry.revisions > 1 then
@@ -1052,14 +1054,14 @@ albumView p id =
             if canPublishAlbum p.pubkey alb members and p.uploadStatus == "" then
               UI.button { UI.btn | kind = UI.Plain } [G.send @Msg (PublishAlbum alb.id)] "Make album and {L.length members} images public"
             else UI.none Unit,
-            if strlen p.uploadStatus > 0 then UI.badge UI.Accent p.uploadStatus else UI.none Unit,
-            if strlen p.keyError > 0 then UI.label { UI.txt | tone = UI.Danger } p.keyError else UI.none Unit,
+            if String.len p.uploadStatus > 0 then UI.badge UI.Accent p.uploadStatus else UI.none Unit,
+            if String.len p.keyError > 0 then UI.label { UI.txt | tone = UI.Danger } p.keyError else UI.none Unit,
             if canTombstone p.operators p.pubkey alb.pubkey then
               UI.button { UI.btn | kind = UI.Destructive, size = UI.Caption } [G.send @Msg (RequestTombstone "album" alb.id)] "Delete album"
             else UI.none Unit]],
         UI.vstack { UI.stack | gap = 1 } [
-          UI.label { UI.txt | size = UI.Title } (if strlen alb.title > 0 then alb.title else alb.id),
-          if strlen alb.description > 0 then UI.label { UI.txt | size = UI.Body, tone = UI.Muted, pre = True } alb.description else UI.none Unit,
+          UI.label { UI.txt | size = UI.Title } (if String.len alb.title > 0 then alb.title else alb.id),
+          if String.len alb.description > 0 then UI.label { UI.txt | size = UI.Body, tone = UI.Muted, pre = True } alb.description else UI.none Unit,
           if alb.tags != Nil then UI.hstack { UI.stack | gap = 2, wrap = True } (L.map tagLink alb.tags) else UI.none Unit],
         UI.hstack { UI.stack | gap = 4, wrap = True, align = UI.Start } (L.map (albumCard cat) members),
         albumPreview id members].
@@ -1114,4 +1116,4 @@ serveGallery root host port operators onReady =
         route = RouteTo,
         title = pageTitle,
         status = pageStatus };
-      Ok (Live.serveRoutedStatus cfg app)).
+      Ok (Mvu.run (Live.driver (Live.withStatus cfg app)) (Live.application app))).

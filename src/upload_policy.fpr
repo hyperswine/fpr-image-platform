@@ -60,8 +60,8 @@ storeAuthorized cfg batch signature hash body cleaned =
         Err why -> Err why
       | Ok pub ->
           if D.sha256 body != hash then Err "upload digest mismatch" else
-          storedHash = if strlen body == strlen cleaned and body == cleaned then hash else D.sha256 cleaned;
-          allowance = if Log.trustTier cfg.operators cat pub == "probation" then reserve cfg.root cat pub storedHash (strlen cleaned) else Ok Unit;
+          storedHash = if String.len body == String.len cleaned and body == cleaned then hash else D.sha256 cleaned;
+          allowance = if Log.trustTier cfg.operators cat pub == "probation" then reserve cfg.root cat pub storedHash (String.len cleaned) else Ok Unit;
           case allowance of
             Err why -> Err why
           | Ok _ -> Store.commitBytes (Store.Store cfg.root) storedHash cleaned)).

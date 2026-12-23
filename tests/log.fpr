@@ -133,7 +133,7 @@ main =
     description = "", tags = Nil, visibility = "public",
     mime = "image/png", ext = "png", width = 800, height = 600, hasAlpha = True,
     thumb = v1, preview = O.None, full = v2, ts = 260 };
-  browserSig = mustOk "browser sig" (Crypto.signHex seed1Hex (strcat "fpr-signkey/v1\n" (Log.signingMessage browserPayload)));
+  browserSig = mustOk "browser sig" (Crypto.signHex seed1Hex (String.cat "fpr-signkey/v1\n" (Log.signingMessage browserPayload)));
   browserRec = { v = Log.recordVersion, payload = browserPayload, sig = browserSig };
   browserVerifyRes = Log.verifyRecord browserRec;
 

@@ -61,18 +61,18 @@ emptyQuery = {
 # ---- tokenizer (preserves "quoted phrases") ----------------------------------
 
 tokenize : String -> List String .
-tokenize s = L.reverse (tokGo s 0 (strlen s) False "" Nil).
+tokenize s = L.reverse (tokGo s 0 (String.len s) False "" Nil).
 
 tokGo : String -> (i : Int | measure (n - i)) -> (n : Int) -> Bool -> String -> List String -> List String .
-tokGo s i n inQuote cur acc | i >= n = if strlen cur > 0 then cur :: acc else acc.
+tokGo s i n inQuote cur acc | i >= n = if String.len cur > 0 then cur :: acc else acc.
 tokGo s i n inQuote cur acc =
-  c = charAt s i;
+  c = String.at s i;
   if c == 34 then tokGo s (i + 1) n (not inQuote) cur acc
   else if not inQuote and (c == 32 or c == 9 or c == 10 or c == 13) then
-    acc2 = if strlen cur > 0 then cur :: acc else acc;
+    acc2 = if String.len cur > 0 then cur :: acc else acc;
     tokGo s (i + 1) n False "" acc2
   else
-    tokGo s (i + 1) n inQuote (strcat cur (chr c)) acc.
+    tokGo s (i + 1) n inQuote (String.cat cur (String.fromCode c)) acc.
 
 # ---- Gregorian YYYY-MM-DD -> UTC Unix timestamp ------------------------------
 
@@ -126,20 +126,20 @@ applyToken : Query -> String -> Query .
 applyToken q raw =
   tok = S.trim raw;
   low = S.toLower tok;
-  if strlen tok == 0 then q
+  if String.len tok == 0 then q
   else if S.startsWith "-tag:" low then
     v = S.dropLeft 5 low;
-    if strlen v > 0 then { q | excludeTags = v :: q.excludeTags } else q
+    if String.len v > 0 then { q | excludeTags = v :: q.excludeTags } else q
   else if S.startsWith "tag:" low then
     v = S.dropLeft 4 low;
-    if strlen v > 0 then { q | tags = v :: q.tags } else q
+    if String.len v > 0 then { q | tags = v :: q.tags } else q
   else if S.startsWith "user:" low then
     v0 = S.dropLeft 5 low;
     v = if S.startsWith "@" v0 then S.dropLeft 1 v0 else v0;
-    if strlen v > 0 then { q | user = O.Some v } else q
+    if String.len v > 0 then { q | user = O.Some v } else q
   else if S.startsWith "type:" low then
     v = S.dropLeft 5 low;
-    if strlen v > 0 then { q | mimeType = O.Some (normalizeMimeFilter v) } else q
+    if String.len v > 0 then { q | mimeType = O.Some (normalizeMimeFilter v) } else q
   else if S.startsWith "width:" low then
     (lo, hi) = parseIntBound (S.dropLeft 6 low);
     { q | minWidth = (case lo of O.Some _ -> lo | O.None -> q.minWidth),
@@ -154,13 +154,13 @@ applyToken q raw =
     { q | beforeTs = parseIsoDate (S.dropLeft 7 low) True }
   else if S.startsWith "album:" low then
     v = S.dropLeft 6 tok;
-    if strlen v > 0 then { q | albumId = O.Some v } else q
+    if String.len v > 0 then { q | albumId = O.Some v } else q
   else if S.startsWith "orientation:" low then
     v = S.dropLeft 12 low;
     if v == "landscape" or v == "portrait" or v == "square" then { q | orientation = O.Some v } else q
   else if S.startsWith "text:" low then
     v = S.trim (S.dropLeft 5 low);
-    if strlen v > 0 then { q | textTerms = v :: q.textTerms } else q
+    if String.len v > 0 then { q | textTerms = v :: q.textTerms } else q
   else if low == "has:transparency" or low == "has:alpha" then
     { q | requireAlpha = True }
   else

@@ -62,7 +62,7 @@ boxFromJson : J.Value -> O.Option OcrBox .
 boxFromJson v =
   case (J.stringField "text" v, J.intField "x" v, J.intField "y" v, J.intField "w" v, J.intField "h" v) of
     (O.Some txt, O.Some x, O.Some y, O.Some w, O.Some h) ->
-      if strlen txt > 0 and w > 0 and h > 0 then O.Some { text = txt, x = x, y = y, w = w, h = h }
+      if String.len txt > 0 and w > 0 and h > 0 then O.Some { text = txt, x = x, y = y, w = w, h = h }
       else O.None
   | _ -> O.None.
 
@@ -89,7 +89,7 @@ loadIndex root =
   else case F.readText path of
     Err _ -> emptyIndex Unit
   | Ok text ->
-      lines = L.filter (fn l -> strlen (S.trim l) > 0) (S.split "\n" text);
+      lines = L.filter (fn l -> String.len (S.trim l) > 0) (S.split "\n" text);
       m = L.fold (fn acc line -> case decodeEntry line of
           Ok e -> M.insert e.hash e acc
         | Err _ -> acc) (M.empty S.compare) lines;
@@ -115,7 +115,7 @@ parseTsvLine line =
   if L.length cols < 12 then O.None
   else
     txt = S.trim (nthStr 11 cols);
-    if strlen txt == 0 then O.None
+    if String.len txt == 0 then O.None
     else case (S.toInt (nthStr 6 cols), S.toInt (nthStr 7 cols), S.toInt (nthStr 8 cols), S.toInt (nthStr 9 cols)) of
       (Ok x, Ok y, Ok w, Ok h) ->
         if w > 0 and h > 0 then O.Some { text = txt, x = x, y = y, w = w, h = h } else O.None
@@ -159,9 +159,9 @@ matchesTerms idx hash terms =
 matchingBoxes : OcrEntry -> String -> List OcrBox .
 matchingBoxes entry rawTerm =
   term = S.toLower (S.trim rawTerm);
-  if strlen term == 0 then Nil
+  if String.len term == 0 then Nil
   else
-    words = L.filter (fn w -> strlen w > 0) (S.split " " term);
+    words = L.filter (fn w -> String.len w > 0) (S.split " " term);
     L.filter (fn b ->
       bt = S.toLower b.text;
       S.contains term bt or L.any (fn w -> S.contains w bt) words) entry.boxes.
@@ -169,13 +169,13 @@ matchingBoxes entry rawTerm =
 snippet : OcrEntry -> String -> String .
 snippet entry rawTerm =
   txt = entry.text;
-  if strlen txt == 0 then ""
+  if String.len txt == 0 then ""
   else
     term = S.toLower (S.trim rawTerm);
     case S.indexOf term (S.toLower txt) of
-      O.None -> if strlen txt > 120 then "{S.left 120 txt}…" else txt
+      O.None -> if String.len txt > 120 then "{S.left 120 txt}…" else txt
     | O.Some pos ->
         start = if pos > 30 then pos - 30 else 0;
         sub = S.dropLeft start txt;
-        clipped = if strlen sub > 120 then "{S.left 120 sub}…" else sub;
+        clipped = if String.len sub > 120 then "{S.left 120 sub}…" else sub;
         if start > 0 then "…{clipped}" else clipped.

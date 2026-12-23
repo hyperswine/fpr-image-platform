@@ -4,6 +4,7 @@
 # Supports zero-roundtrip copy buttons via data-copy-* attributes (under the 50 ms
 # acknowledgement budget) as well as server-emitted Live.Emit sid "clipboard" orders.
 
+profile extbase.
 JS = use "std/javascript".
 G = use "std/view".
 J = use "std/json".

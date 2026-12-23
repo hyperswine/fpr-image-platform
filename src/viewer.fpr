@@ -5,6 +5,7 @@
 # Uses std/view's G.own so std/live preserves interactive pan/zoom state across
 # updates on the same image/revision while resetting cleanly on navigation.
 
+profile extbase.
 L = use "std/list".
 JS = use "std/javascript".
 G = use "std/view".

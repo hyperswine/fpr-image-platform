@@ -4,6 +4,7 @@
 # Supports single-image upload (publishes 1 Image -> /i/<id>) and multi-image
 # batch upload (publishes N Images + 1 Album -> /a/<album-id>).
 
+profile extbase.
 JS = use "std/javascript".
 G = use "std/view".
 J = use "std/json".

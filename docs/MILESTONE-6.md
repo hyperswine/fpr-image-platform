@@ -14,7 +14,7 @@ Record test results and outstanding work here. A responding health endpoint alon
 
 ## Local implementation and evidence, 12 December 2026
 
-The native build uses FP-RISC 0.23.0. Run `fpr test`, then `fpr build src/main.fpr -o build/ip` and `node tests/readiness.cjs build/ip`. The Node check uses an isolated directory and a loopback listener.
+The native build uses FP-RISC 0.24.0. Run `fpr test`, then `fpr build src/main.fpr -o build/ip` and `node tests/readiness.cjs build/ip`. The Node check uses an isolated directory and a loopback listener.
 
 - Startup refused a missing, empty, comment-only or malformed operator list. A configured server returned a healthy response.
 - The browser requests a ten-minute batch and signs its exact hash list through the existing signing service. The storage handler verifies the signature, current account permissions and hash membership. Probation storage accounting includes unfinished writes. The tests cover expiry, tampering, a changed account policy, an unsigned PUT, a signed retry, byte-for-byte retrieval and unlisted publication.

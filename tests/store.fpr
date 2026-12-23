@@ -18,7 +18,7 @@ isErr r = case r of Ok _ -> False | Err _ -> True.
 errText : Result a String -> String .
 errText r = case r of Ok _ -> "" | Err why -> why.
 
-allBytes = strJoin "" (L.map chr (L.range 0 255)).
+allBytes = strJoin "" (L.map String.fromCode (L.range 0 255)).
 
 main =
   dir = "build/test-store-{Sys.timeUs Unit}";

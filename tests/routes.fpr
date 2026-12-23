@@ -117,14 +117,14 @@ main =
     ("width", J.Integer 640)];
 
   (m3, cmdsSignPub) = App.update (Live.Msg 1 (App.UploadReady (J.render oneMan))) m2;
-  pubSig = mustOk "sign pub" (Crypto.signHex seedHex (strcat "fpr-signkey/v1\n" (extractSignMsg cmdsSignPub)));
+  pubSig = mustOk "sign pub" (Crypto.signHex seedHex (String.cat "fpr-signkey/v1\n" (extractSignMsg cmdsSignPub)));
   (m4, cmdsNav) = App.update (Live.Msg 1 (App.KeySigned pubHex pubSig)) m3;
   newId = case cmdsNav of Live.Navigate _ url :: _ -> S.dropLeft 3 url | _ -> "";
-  publishedOk = strlen newId > 0 and (case Log.getImage m4.cat newId of O.Some _ -> True | O.None -> False);
+  publishedOk = String.len newId > 0 and (case Log.getImage m4.cat newId of O.Some _ -> True | O.None -> False);
 
   # Tombstone the uploaded image
   (m5, cmdsSignTomb) = App.update (Live.Msg 1 (App.RequestTombstone "image" newId)) m4;
-  tombSig = mustOk "sign tomb" (Crypto.signHex seedHex (strcat "fpr-signkey/v1\n" (extractSignMsg cmdsSignTomb)));
+  tombSig = mustOk "sign tomb" (Crypto.signHex seedHex (String.cat "fpr-signkey/v1\n" (extractSignMsg cmdsSignTomb)));
   (m6, _) = App.update (Live.Msg 1 (App.KeySigned pubHex tombSig)) m5;
   tombstonedOk = Log.isTombstoned m6.cat newId and App.pageStatus (App.project 1 m6) == 410;
 
@@ -132,18 +132,18 @@ main =
   batchJson = J.render (J.object [("batch", J.Sequence [oneMan, oneMan])]);
   (unlisted, _) = App.update (Live.Msg 1 App.ToggleVisibility) m6;
   (b1, c1) = App.update (Live.Msg 1 (App.UploadReady batchJson)) unlisted;
-  s1 = mustOk "bs1" (Crypto.signHex seedHex (strcat "fpr-signkey/v1\n" (extractSignMsg c1)));
+  s1 = mustOk "bs1" (Crypto.signHex seedHex (String.cat "fpr-signkey/v1\n" (extractSignMsg c1)));
   (b2, c2) = App.update (Live.Msg 1 (App.KeySigned pubHex s1)) b1;
-  s2 = mustOk "bs2" (Crypto.signHex seedHex (strcat "fpr-signkey/v1\n" (extractSignMsg c2)));
+  s2 = mustOk "bs2" (Crypto.signHex seedHex (String.cat "fpr-signkey/v1\n" (extractSignMsg c2)));
   (b3, c3) = App.update (Live.Msg 1 (App.KeySigned pubHex s2)) b2;
-  s3 = mustOk "bs3" (Crypto.signHex seedHex (strcat "fpr-signkey/v1\n" (extractSignMsg c3)));
+  s3 = mustOk "bs3" (Crypto.signHex seedHex (String.cat "fpr-signkey/v1\n" (extractSignMsg c3)));
   (b4, c4) = App.update (Live.Msg 1 (App.KeySigned pubHex s3)) b3;
   albUrl = case c4 of Live.Navigate _ u :: _ -> u | _ -> "";
   batchAlbumOk = S.startsWith "/a/" albUrl and (case Log.getAlbum b4.cat (S.dropLeft 3 albUrl) of O.Some _ -> True | O.None -> False);
 
   (home, _) = App.update (Live.Msg 1 (App.RouteTo "/")) b4;
   (waiting, request) = App.update (Live.Msg 1 App.ShowUploads) home;
-  proof = mustOk "verify uploads" (Crypto.signHex seedHex (strcat Log.signkeyPrefix (extractSignMsg request)));
+  proof = mustOk "verify uploads" (Crypto.signHex seedHex (String.cat Log.signkeyPrefix (extractSignMsg request)));
   (opened, _) = App.update (Live.Msg 1 (App.KeySigned pubHex proof)) waiting;
   (other, _) = App.update (Live.Joined 2) opened;
   (claimed, _) = App.update (Live.Msg 2 (App.KeyFound pubHex)) other;
@@ -163,7 +163,7 @@ main =
   _ = F.remove policy;
   withoutListing = App.refresh withListing;
   (start, prompt1) = App.update (Live.Msg 1 (App.PublishAlbum (S.dropLeft 3 albUrl))) b4;
-  signPrompt = fn prompt -> mustOk "publication signature" (Crypto.signHex seedHex (strcat Log.signkeyPrefix (extractSignMsg prompt)));
+  signPrompt = fn prompt -> mustOk "publication signature" (Crypto.signHex seedHex (String.cat Log.signkeyPrefix (extractSignMsg prompt)));
   (part1, prompt2) = App.update (Live.Msg 1 (App.KeySigned pubHex (signPrompt prompt1))) start;
   (part2, prompt3) = App.update (Live.Msg 1 (App.KeySigned pubHex (signPrompt prompt2))) part1;
   during = mustOk "still unlisted" (Log.loadCatalogue [pubHex] tmpRoot);

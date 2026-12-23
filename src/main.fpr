@@ -139,7 +139,7 @@ loadOperators opts =
     case F.readText path of
       Err why -> Err "cannot read keys file {path}: {why}"
     | Ok text ->
-        lines = L.filter (fn l -> strlen l > 0 and not (S.startsWith "#" l)) (L.map S.trim (S.split "\n" text));
+        lines = L.filter (fn l -> String.len l > 0 and not (S.startsWith "#" l)) (L.map S.trim (S.split "\n" text));
         if lines == Nil or not (L.all Store.validHash lines) then Err "operator list requires lowercase 64-digit hex public keys"
         else Ok lines.
 
@@ -155,8 +155,8 @@ readSeedHex path =
 
 parseTags : String -> List String .
 parseTags raw =
-  if strlen (S.trim raw) == 0 then Nil
-  else L.filter (fn t -> strlen t > 0) (L.map S.trim (S.split "," raw)).
+  if String.len (S.trim raw) == 0 then Nil
+  else L.filter (fn t -> String.len t > 0) (L.map S.trim (S.split "," raw)).
 
 # ---- ip serve ----------------------------------------------------------------
 
@@ -483,7 +483,7 @@ ocrIndexCommand opts operands =
       case F.readText impPath of
         Err why -> PR.fail 1 "ip ocr-index: read {impPath}: {why}"
       | Ok text ->
-          lines = L.filter (fn l -> strlen (S.trim l) > 0) (S.split "\n" text);
+          lines = L.filter (fn l -> String.len (S.trim l) > 0) (S.split "\n" text);
           added = L.fold (fn n line -> case Ocr.decodeEntry line of
               Ok e -> (case Ocr.saveEntry root e of Ok _ -> n + 1 | Err _ -> n)
             | Err _ -> n) 0 lines;

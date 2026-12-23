@@ -54,9 +54,9 @@ writeResp conn status headers body =
   head = strJoin "" [
     "HTTP/1.1 ", str status, " ", statusReason status, "\r\n",
     H.renderHeaders headers,
-    "content-length: ", str (strlen body), "\r\n",
+    "content-length: ", str (String.len body), "\r\n",
     "connection: close\r\n\r\n"];
-  _ = ST.write (strcat head body) conn;
+  _ = ST.write (String.cat head body) conn;
   Unit.
 
 writeText : ST.Stream -> Int -> String -> Unit .
@@ -109,10 +109,10 @@ pumpToConn src conn head total =
     else case ST.read (if left < 65536 then left else 65536) src of
         Err _ -> (False, (left, ""))
       | Ok chunk ->
-          if strlen chunk == 0 then (False, (left, ""))
-          else case ST.write (strcat pending chunk) conn of
+          if String.len chunk == 0 then (False, (left, ""))
+          else case ST.write (String.cat pending chunk) conn of
             Err _ -> (False, (left, ""))
-          | Ok _ -> (True, (left - strlen chunk, "")));
+          | Ok _ -> (True, (left - String.len chunk, "")));
   Unit.
 
 etagMatches : String -> List (String, String) -> Bool .
@@ -191,7 +191,7 @@ registerBegin cfg conn req =
       handle = S.toLower (S.trim (J.stringOr "" "handle" v));
       pub = J.stringOr "" "pubkey" v;
       if not (Log.validHandle handle) then writeText conn 400 "invalid handle (3-24 lowercase letters, digits, hyphens)\n"
-      else if strlen pub != 64 then writeText conn 400 "invalid pubkey\n"
+      else if String.len pub != 64 then writeText conn 400 "invalid pubkey\n"
       else case Log.loadCatalogue cfg.operators cfg.root of
         Err why -> writeText conn 500 "catalogue error: {why}\n"
       | Ok cat -> (case M.get handle cat.handles of
@@ -221,7 +221,7 @@ registerFinish cfg conn req =
       pow = J.stringOr "" "pow" v;
       ts = J.intOr 0 "ts" v;
       sig = J.stringOr "" "sig" v;
-      if not (Log.validHandle handle) or strlen pub != 64 or strlen nonce == 0 or strlen sig != 128 then
+      if not (Log.validHandle handle) or String.len pub != 64 or String.len nonce == 0 or String.len sig != 128 then
         writeText conn 400 "missing or invalid registration fields\n"
       else
         powHash = Log.registerPowHash handle pub nonce pow;
@@ -258,7 +258,7 @@ serveObjectReq cfg conn req =
       ("access-control-max-age", "86400")] ""
   else if req.method != "GET" and req.method != "HEAD" then
     writeText conn 405 "method not allowed\n"
-  else if strlen req.query > 0 then
+  else if String.len req.query > 0 then
     writeText conn 400 "an object URL has no query string\n"
   else
     h = S.dropLeft 3 req.path;

@@ -6,7 +6,7 @@ S = use "std/string".
 L = use "std/list".
 
 b : List Int -> String .
-b xs = strJoin "" (L.map chr xs).
+b xs = strJoin "" (L.map String.fromCode xs).
 
 u32be : Int -> String .
 u32be n = b [(n / 16777216) % 256, (n / 65536) % 256, (n / 256) % 256, n % 256].
@@ -21,7 +21,7 @@ u24le : Int -> String .
 u24le n = b [n % 256, (n / 256) % 256, (n / 65536) % 256].
 
 pngChunk : String -> String -> String .
-pngChunk ctype payload = strJoin "" [u32be (strlen payload), ctype, payload, b [0, 0, 0, 0]].
+pngChunk ctype payload = strJoin "" [u32be (String.len payload), ctype, payload, b [0, 0, 0, 0]].
 
 makePng : Int -> Int -> Int -> String -> String .
 makePng w h colorType extraChunks =
@@ -42,17 +42,17 @@ makeJpeg w h extraSegs =
 makeWebpVp8L : Int -> Int -> Bool -> String .
 makeWebpVp8L w h alpha =
   bits = (w - 1) + BITSHIFTL (h - 1) 14 + (if alpha then BITSHIFTL 1 28 else 0);
-  chunkData = strcat (chr 47) (u32le bits);
+  chunkData = String.cat (String.fromCode 47) (u32le bits);
   # padded chunk size is 5 -> pad 1 byte to 6
-  chunk = strJoin "" ["VP8L", u32le 5, chunkData, chr 0];
-  riffSize = 4 + strlen chunk;
+  chunk = strJoin "" ["VP8L", u32le 5, chunkData, String.fromCode 0];
+  riffSize = 4 + String.len chunk;
   strJoin "" ["RIFF", u32le riffSize, "WEBP", chunk].
 
 makeWebpVp8X : Int -> Int -> Int -> String -> String .
 makeWebpVp8X w h flags extra =
   vp8xData = strJoin "" [b [flags, 0, 0, 0], u24le (w - 1), u24le (h - 1)];
   vp8x = strJoin "" ["VP8X", u32le 10, vp8xData];
-  riffSize = 4 + strlen vp8x + strlen extra;
+  riffSize = 4 + String.len vp8x + String.len extra;
   strJoin "" ["RIFF", u32le riffSize, "WEBP", vp8x, extra].
 
 isErr : Result a String -> Bool .
@@ -86,10 +86,10 @@ main =
   exifWebpChunkRes = Img.validate exifWebpChunk;
 
   badMagic = Img.validate "not an image at all";
-  truncPng = Img.validate (substr validPng 0 16);
+  truncPng = Img.validate (String.sub validPng 0 16);
 
   xmp = strJoin "" [b [255, 225], u16be 5, "XMP"];
-  oddExif = strJoin "" ["EXIF", u32le 3, "odd", chr 0];
+  oddExif = strJoin "" ["EXIF", u32le 3, "odd", String.fromCode 0];
   Test.run [
     Test.equal "PNG removes complete EXIF chunks" (Ok (makePng 100 100 2 "")) (Upload.prepare exifPng),
     Test.equal "clean PNG unchanged" (Ok validPng) (Upload.prepare validPng),
@@ -100,20 +100,20 @@ main =
       (Ok (makeWebpVp8X 800 600 16 "")) (Upload.prepare (makeWebpVp8X 800 600 24 oddExif)),
     Test.equal "clean WebP unchanged" (Ok validWebp) (Upload.prepare validWebp),
     Test.that "reject JPEG overrun" (isErr (Upload.prepare (b [255,216,255,225,255,255]))),
-    Test.that "reject PNG overrun" (isErr (Upload.prepare (substr exifPng 0 41))),
+    Test.that "reject PNG overrun" (isErr (Upload.prepare (String.sub exifPng 0 41))),
     Test.that "reject WebP overrun" (isErr (Upload.prepare (makeWebpVp8X 20 20 8 ("EXIF" + u32le 99)))) ,
     Test.equal "valid PNG parsed with dimensions and alpha"
-      (Ok { format = "png", mime = "image/png", ext = "png", width = 1920, height = 1080, bytes = strlen validPng, hasAlpha = True })
+      (Ok { format = "png", mime = "image/png", ext = "png", width = 1920, height = 1080, bytes = String.len validPng, hasAlpha = True })
       pngRes,
     Test.that "PNG with eXIf chunk is rejected" (isErr exifPngRes and S.contains "EXIF" (errText exifPngRes)),
     Test.that "PNG exceeding 16384px side limit is rejected" (isErr hugePngRes and S.contains "exceed" (errText hugePngRes)),
     Test.that "PNG exceeding 64MP pixel limit is rejected" (isErr mpPngRes and S.contains "pixel" (errText mpPngRes)),
     Test.equal "valid JPEG parsed with SOF0 dimensions"
-      (Ok { format = "jpeg", mime = "image/jpeg", ext = "jpg", width = 1280, height = 720, bytes = strlen validJpeg, hasAlpha = False })
+      (Ok { format = "jpeg", mime = "image/jpeg", ext = "jpg", width = 1280, height = 720, bytes = String.len validJpeg, hasAlpha = False })
       jpegRes,
     Test.that "JPEG with APP1 Exif is rejected" (isErr exifJpegRes and S.contains "EXIF" (errText exifJpegRes)),
     Test.equal "valid WebP VP8L parsed with alpha"
-      (Ok { format = "webp", mime = "image/webp", ext = "webp", width = 800, height = 600, bytes = strlen validWebp, hasAlpha = True })
+      (Ok { format = "webp", mime = "image/webp", ext = "webp", width = 800, height = 600, bytes = String.len validWebp, hasAlpha = True })
       webpRes,
     Test.that "WebP with VP8X EXIF flag is rejected" (isErr exifWebpFlagRes and S.contains "EXIF" (errText exifWebpFlagRes)),
     Test.that "WebP with EXIF chunk is rejected" (isErr exifWebpChunkRes and S.contains "EXIF" (errText exifWebpChunkRes)),

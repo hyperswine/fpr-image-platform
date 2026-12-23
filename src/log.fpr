@@ -140,7 +140,7 @@ emptyCatalogue = {
 
 validId : String -> Bool .
 validId s =
-  n = strlen s;
+  n = String.len s;
   n >= 1 and n <= 64 and S.allChars isIdChar s.
 
 isIdChar : Int -> Bool .
@@ -150,7 +150,7 @@ isIdChar c =
 
 validHandle : String -> Bool .
 validHandle s =
-  n = strlen s;
+  n = String.len s;
   n >= 3 and n <= 24 and S.allChars isHandleChar s.
 
 isHandleChar : Int -> Bool .
@@ -181,7 +181,7 @@ logPath root = P.join root "control.log".
 #   "anonymous" -- unregistered key
 trustTier : List String -> Catalogue -> String -> String .
 trustTier operators cat pub =
-  if strlen pub != 64 then "anonymous"
+  if String.len pub != 64 then "anonymous"
   else if operators == Nil or L.member pub operators then "operator"
   else case M.get pub cat.grants of
     O.Some g ->
@@ -219,12 +219,12 @@ hexNibble c =
   else 16.
 
 leadingZeroBitsHex : String -> Int .
-leadingZeroBitsHex h = leadingZeroGo h 0 (strlen h) 0.
+leadingZeroBitsHex h = leadingZeroGo h 0 (String.len h) 0.
 
 leadingZeroGo : String -> (i : Int | measure (n - i)) -> (n : Int) -> Int -> Int .
 leadingZeroGo h i n acc | i >= n = acc.
 leadingZeroGo h i n acc =
-  v = hexNibble (charAt h i);
+  v = hexNibble (String.at h i);
   if v == 0 then leadingZeroGo h (i + 1) n (acc + 4)
   else if v == 1 then acc + 3
   else if v <= 3 then acc + 2
@@ -344,7 +344,7 @@ verifyRecord sr =
   else
     pub = pubkeyOf sr.payload;
     msg = signingMessage sr.payload;
-    if Crypto.verifyHex pub msg sr.sig or Crypto.verifyHex pub (strcat signkeyPrefix msg) sr.sig then Ok Unit
+    if Crypto.verifyHex pub msg sr.sig or Crypto.verifyHex pub (String.cat signkeyPrefix msg) sr.sig then Ok Unit
     else Err "invalid Ed25519 signature for pubkey {S.left 12 pub}".
 
 encodeSignedRecord : SignedRecord -> String .
@@ -384,7 +384,7 @@ imageRevFromJson isRevise v =
   ts = J.intOr (0 - 1) "ts" v;
   alpha = J.boolOr False "has_alpha" v;
   if not (validId id) then Err "invalid image id: {id}"
-  else if strlen pub == 0 or strlen mime == 0 or ts < 0 or w <= 0 or h <= 0 then Err "image record missing required fields"
+  else if String.len pub == 0 or String.len mime == 0 or ts < 0 or w <= 0 or h <= 0 then Err "image record missing required fields"
   else if not (validVisibility vis) then Err "invalid visibility: {vis}"
   else if rev < 1 then Err "invalid revision: {rev}"
   else
@@ -563,7 +563,7 @@ readSnapshot root =
 
 verifySnapshot : List String -> Snapshot -> Result Catalogue String .
 verifySnapshot operators snapshot =
-  lines = L.filter (fn l -> strlen (S.trim l) > 0) (S.split "\n" snapshot.text);
+  lines = L.filter (fn l -> String.len (S.trim l) > 0) (S.split "\n" snapshot.text);
   listings = L.filter (fn h -> h != "") (S.split "\n" snapshot.policy);
   if not (L.all Store.validHash listings) then Err "invalid public listing digest"
   else replayLines operators listings emptyCatalogue lines 1.
