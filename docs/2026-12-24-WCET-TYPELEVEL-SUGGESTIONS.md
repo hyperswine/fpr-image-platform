@@ -68,4 +68,6 @@ perPage = clampRange 1 96 (paramIntOr "per_page" defaultPerPage params);
 
 ## 3. Sites that already use these features
 
-None found: a search of `src/` for `Refine` and `require` found no use.
+None found: a search of `src/` found no `Refine` declaration and no
+  `require (...)` precondition. The search for `require` does match the
+  record field `requireAlpha` (`src/search.fpr:39`), which is unrelated.
