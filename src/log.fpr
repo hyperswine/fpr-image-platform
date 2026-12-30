@@ -11,6 +11,7 @@
 
 Crypto = use "crypto".
 Store = use "store".
+Decode = use "std/decode".
 D = use "std/digest".
 F = use "std/file".
 J = use "std/json".
@@ -356,20 +357,20 @@ encodeSignedRecord sr =
 
 # ---- JSON decoding -----------------------------------------------------------
 
-variantFromJson : J.Value -> Result Variant String .
-variantFromJson v =
-  case (J.stringField "hash" v, J.intField "width" v, J.intField "height" v, J.intField "bytes" v, J.stringField "mime" v) of
-    (O.Some h, O.Some w, O.Some ht, O.Some b, O.Some m) ->
-      if not (Store.validHash h) then Err "variant hash is invalid: {h}"
-      else if w <= 0 or ht <= 0 or b <= 0 then Err "variant dimensions/bytes must be positive"
-      else Ok { hash = h, width = w, height = ht, bytes = b, mime = m }
-  | _ -> Err "variant missing required fields".
+# The publish manifest and the persistent log share the same variant schema.
+variantDecoder : Decode.Decoder Variant .
+variantDecoder =
+  positive = Decode.check (fn n -> if n > 0 then Ok n else Err "must be positive") Decode.int;
+  hash = Decode.check (fn h -> if Store.validHash h then Ok h else Err "invalid variant hash") Decode.string;
+  Decode.map5 (fn h w ht b m -> {hash=h, width=w, height=ht, bytes=b, mime=m})
+    (Decode.field "hash" hash) (Decode.field "width" positive) (Decode.field "height" positive)
+    (Decode.field "bytes" positive) (Decode.field "mime" Decode.string).
 
-optVariantFromJson : String -> J.Value -> Result (O.Option Variant) String .
-optVariantFromJson key v = case J.field key v of
-    O.None -> Ok O.None
-  | O.Some J.Null -> Ok O.None
-  | O.Some inner -> (case variantFromJson inner of Ok pv -> Ok (O.Some pv) | Err why -> Err why).
+# Older records may omit preview or store null. A present object must pass the same checks as full and thumb.
+variantsFromJson v = Decode.run
+  (Decode.map3 (fn full thumb preview -> (full, thumb, preview))
+    (Decode.field "full" variantDecoder) (Decode.field "thumb" variantDecoder)
+    (Decode.optional "preview" O.None (Decode.map O.Some variantDecoder))) v.
 
 imageRevFromJson : Bool -> J.Value -> Result ImageRev String .
 imageRevFromJson isRevise v =
@@ -390,20 +391,16 @@ imageRevFromJson isRevise v =
   else
     prev = J.stringOr "" "prev" v;
     if isRevise and prev == "" then Err "Revise record missing prev hash"
-    else case (J.field "thumb" v, J.field "full" v, optVariantFromJson "preview" v) of
-      (O.Some tv, O.Some fv, Ok optPv) -> (case (variantFromJson tv, variantFromJson fv) of
-          (Ok thumb, Ok full) -> Ok {
-              id = id, rev = rev, prev = prev, pubkey = pub, title = title,
-              description = J.stringOr "" "description" v,
-              tags = J.stringListField "tags" v,
-              visibility = vis, mime = mime,
-              ext = J.stringOr (extForMime mime) "ext" v,
-              width = w, height = h, hasAlpha = alpha,
-              thumb = thumb, preview = optPv, full = full, ts = ts }
-        | (Err why, _) -> Err "thumb: {why}"
-        | (_, Err why) -> Err "full: {why}")
-    | (_, _, Err why) -> Err "preview: {why}"
-    | _ -> Err "image record missing thumb or full variant".
+    else case variantsFromJson v of
+      Ok (full, thumb, optPv) -> Ok {
+        id = id, rev = rev, prev = prev, pubkey = pub, title = title,
+        description = J.stringOr "" "description" v,
+        tags = J.stringListField "tags" v,
+        visibility = vis, mime = mime,
+        ext = J.stringOr (extForMime mime) "ext" v,
+        width = w, height = h, hasAlpha = alpha,
+        thumb = thumb, preview = optPv, full = full, ts = ts }
+    | Err why -> Err why.
 
 payloadFromJson : J.Value -> Result RecordKind String .
 payloadFromJson v =

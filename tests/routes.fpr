@@ -172,7 +172,19 @@ main =
   after = mustOk "published" (Log.loadCatalogue [pubHex] tmpRoot);
   _ = F.removeAll tmpRoot;
 
+  # One malformed variant crosses both boundaries. The UI and replay name the
+  # same field; the surrounding manifest and record have their own schemas.
+  badThumb = J.object [("hash", J.Text (S.repeat 64 "a")), ("width", J.Integer 0),
+    ("height", J.Integer 1), ("bytes", J.Integer 1), ("mime", J.Text "image/png")];
+  goodFull = Log.variantToJson {hash=S.repeat 64 "a", width=1, height=1, bytes=1, mime="image/png"};
+  shared = [("thumb", badThumb), ("full", goodFull)];
+  uploadFailure = App.buildOnePublish pubHex "public" 1 0 (J.object shared);
+  replayFailure = Log.imageRevFromJson False (J.object (shared + [("id", J.Text "photo"), ("pubkey", J.Text pubHex),
+    ("rev", J.Integer 1), ("ts", J.Integer 1), ("width", J.Integer 1), ("height", J.Integer 1),
+    ("mime", J.Text "image/png"), ("visibility", J.Text "public")]));
   Test.run [
+    Test.that "publish and replay report the same invalid variant field"
+      (case (uploadFailure, replayFailure) of (Err a, Err b) -> a == "thumb.width: must be positive" and a == b | _ -> False),
     Test.that "album listing alone cannot expose unlisted images" (Log.publicFeed partialListing False == Nil),
     Test.that "site listing covers only selected records" (case Log.publicFeed siteListed False of Log.FeedAlbum a :: Nil -> "/a/{a.id}" == albUrl | _ -> False),
     Test.that "gallery exposes loading targets" (S.contains "data-photo" galleryHtml and S.contains "data-screen" galleryHtml),

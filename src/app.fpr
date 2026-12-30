@@ -16,7 +16,6 @@ Log = use "log".
 Crypto = use "crypto".
 Ocr = use "ocr".
 Search = use "search".
-Store = use "store".
 Handlers = use "http_handlers".
 Clip = use "clipboard".
 Up = use "uploader".
@@ -273,21 +272,6 @@ canTombstone operators pub ownerPub =
 
 # ---- upload manifest parsing & record building -------------------------------
 
-parseVariantJson : J.Value -> Result Log.Variant String .
-parseVariantJson v =
-  case (J.stringField "hash" v, J.intField "width" v, J.intField "height" v, J.intField "bytes" v, J.stringField "mime" v) of
-    (O.Some h, O.Some w, O.Some ht, O.Some b, O.Some m) ->
-      if not (Store.validHash h) then Err "invalid variant hash"
-      else if w <= 0 or ht <= 0 or b <= 0 then Err "invalid variant dimensions"
-      else Ok { hash = h, width = w, height = ht, bytes = b, mime = m }
-  | _ -> Err "variant missing fields".
-
-parseOptVariantJson : String -> J.Value -> Result (O.Option Log.Variant) String .
-parseOptVariantJson key v = case J.field key v of
-    O.None -> Ok O.None
-  | O.Some J.Null -> Ok O.None
-  | O.Some inner -> (case parseVariantJson inner of Ok pv -> Ok (O.Some pv) | Err why -> Err why).
-
 stripExt : String -> String .
 stripExt name =
   trimmed = S.trim name;
@@ -304,36 +288,32 @@ buildOnePublish pubkey visibility sid idx v =
   w = J.intOr 0 "width" v;
   h = J.intOr 0 "height" v;
   alpha = J.boolOr False "has_alpha" v;
-  case (J.field "full" v, J.field "thumb" v, parseOptVariantJson "preview" v) of
-    (O.Some fv, O.Some tv, Ok optPv) -> (case (parseVariantJson fv, parseVariantJson tv) of
-        (Ok fullVar, Ok thumbVar) ->
-          ts = C.now Unit;
-          digest = D.sha256 "{fullVar.hash}:{ts}:{sid}:{idx}:{Sys.timeUs Unit}";
-          idLen = if visibility == "unlisted" then 16 else 8;
-          id = "i-{S.left idLen digest}";
-          rec = Log.RecPublish {
-            id = id,
-            rev = 1,
-            prev = "",
-            pubkey = pubkey,
-            title = stripExt name,
-            description = "",
-            tags = Nil,
-            visibility = visibility,
-            mime = mime,
-            ext = ext,
-            width = if w > 0 then w else fullVar.width,
-            height = if h > 0 then h else fullVar.height,
-            hasAlpha = alpha,
-            thumb = thumbVar,
-            preview = optPv,
-            full = fullVar,
-            ts = ts };
-          Ok (rec, id)
-      | (Err why, _) -> Err "full: {why}"
-      | (_, Err why) -> Err "thumb: {why}")
-  | (_, _, Err why) -> Err "preview: {why}"
-  | _ -> Err "upload manifest missing full or thumb variant".
+  case Log.variantsFromJson v of
+    Ok (fullVar, thumbVar, optPv) ->
+      ts = C.now Unit;
+      digest = D.sha256 "{fullVar.hash}:{ts}:{sid}:{idx}:{Sys.timeUs Unit}";
+      idLen = if visibility == "unlisted" then 16 else 8;
+      id = "i-{S.left idLen digest}";
+      rec = Log.RecPublish {
+        id = id,
+        rev = 1,
+        prev = "",
+        pubkey = pubkey,
+        title = stripExt name,
+        description = "",
+        tags = Nil,
+        visibility = visibility,
+        mime = mime,
+        ext = ext,
+        width = if w > 0 then w else fullVar.width,
+        height = if h > 0 then h else fullVar.height,
+        hasAlpha = alpha,
+        thumb = thumbVar,
+        preview = optPv,
+        full = fullVar,
+        ts = ts };
+      Ok (rec, id)
+  | Err why -> Err why.
 
 buildBatchGo : String -> String -> Int -> Int -> (vs : List J.Value | measure vs) -> List (Log.RecordKind, String) -> Result (List (Log.RecordKind, String)) String .
 buildBatchGo pubkey vis sid idx vs acc = case vs of

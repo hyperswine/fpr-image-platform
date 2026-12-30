@@ -1,0 +1,23 @@
+profile extbase.
+Log = use "../src/log".
+J = use "std/json".
+O = use "std/option".
+Test = use "std/test".
+S = use "std/string".
+
+variant width = J.object [("hash", J.Text (S.repeat 64 "a")), ("width", width),
+  ("height", J.Integer 2), ("bytes", J.Integer 3), ("mime", J.Text "image/png")].
+manifest thumb extra = J.object ([("full", variant (J.Integer 1)), ("thumb", thumb)] + extra).
+main =
+  good = variant (J.Integer 1);
+  read extras = Log.variantsFromJson (manifest good extras);
+  Test.run [
+    Test.that "preview omitted" (case read Nil of Ok (_, _, O.None) -> True | _ -> False),
+    Test.equal "null preview is absent" (read Nil) (read [("preview", J.Null)]),
+    Test.that "preview present" (case read [("preview", good)] of Ok (a, b, O.Some c) -> a == b and a == c | _ -> False),
+    Test.equal "nonpositive nested width" (Err "thumb.width: must be positive")
+      (Log.variantsFromJson (manifest (variant (J.Integer 0)) Nil)),
+    Test.that "bad preview names its field" (case read [("preview", variant (J.Text "1"))] of
+      Err why -> S.contains "preview.width:" why | _ -> False),
+    Test.that "thumb is required" (case Log.variantsFromJson (J.object [("full", good)]) of
+      Err why -> S.contains "thumb:" why | _ -> False)].
