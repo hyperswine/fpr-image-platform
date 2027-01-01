@@ -2,6 +2,7 @@
 #                  albums, tombstones, Probation/Grant trust tiers, and PoW checks.
 Crypto = use "../src/crypto".
 Log = use "../src/log".
+Cache = use "../src/catalogue_cache".
 Upload = use "../src/upload_policy".
 Test = use "std/test".
 F = use "std/file".
@@ -122,9 +123,33 @@ main =
   trustedPubOk = not (isErr (Log.applyRecord [pub1] catP3 probPub));
 
   # 7. Tombstone img1
+  (cache, initial) = mustOk "open verified cache" (Cache.open dir [pub1]);
+  hit = mustOk "warm cache" (Cache.load cache);
+  policy = "{dir}/public-listings.sha256";
+  _ = mustOk "bad policy" (F.writeText policy "invalid");
+  rejected = isErr (Cache.load cache);
+  _ = mustOk "restore policy" (F.writeText policy initial.snapshot.policy);
+  _ = mustOk "second account" (Log.appendRecord [pub1] dir reg2);
+  _ = mustOk "unlisted image" (Log.appendRecord [pub1] dir probUnl);
+  hidden = mustOk "hidden" (Cache.load cache);
+  _ = mustOk "list only this upload" (F.writeText policy (D.sha256 (Log.encodeSignedRecord probUnl)));
+  visible = mustOk "listed" (Cache.load cache);
+  _ = (if Sys.args Unit == ["--bench-cache"] then
+    rounds = L.range 1 10;
+    start = Sys.timeUs Unit;
+    _ = L.each (fn i -> mustOk "uncached" (Log.loadCatalogue [pub1] dir)) rounds;
+    middle = Sys.timeUs Unit;
+    _ = L.each (fn i -> mustOk "cached" (Cache.load cache)) rounds;
+    stop = Sys.timeUs Unit;
+    print "10 signed catalogue reads in us: replay {middle - start}, cache {stop - middle}"
+  else Unit);
   tombRec = mustOk "sign tomb" (Log.signRecord seed1Hex (Log.RecTombstone {
     target = "img1", kind = "image", pubkey = pub1, reason = "deleted by user", ts = 250 }));
   catAfter = mustOk "append tomb" (Log.appendRecord [pub1] dir tombRec);
+  fresh = mustOk "cache refresh" (Cache.load cache);
+  _ = mustOk "bad log" (F.writeText (Log.logPath dir) "malformed");
+  invalid = isErr (Cache.load cache);
+  _ = kill cache;
   refsAfter = Log.referencedHashes catAfter;
 
   # 8. Browser std/signkey-prefixed Ed25519 signature must also verify
@@ -146,6 +171,11 @@ main =
 
   _ = F.removeAll dir;
   Test.run [
+    Test.that "cache hit uses verified snapshot" (hit.json == initial.json and hit.etag == initial.etag),
+    Test.that "policy-only publication changes ETag without appending"
+      (hidden.cat.recordCount == visible.cat.recordCount and hidden.etag != visible.etag and hidden.json != visible.json),
+    Test.that "catalogue cache rejects malformed log and policy after a hit" (rejected and invalid),
+    Test.that "tombstone invalidates cached image and catalogue ETag" (visible.etag != fresh.etag and Log.isTombstoned fresh.cat "img1"),
     Test.that "competing writer refused" (isErr busy),
     Test.equal "signed batch permits first hash" (Ok pub1) (authorize 100 batch proof h1),
     Test.equal "retry within expiry" (Ok pub1) (authorize 700 batch proof h2),

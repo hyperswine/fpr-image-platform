@@ -1,0 +1,48 @@
+# Intent: one server, one root and operator list. Every read checks both
+# snapshot files. Only successful verification replaces the last good entry.
+# Direct requests always receive errors, even if a prior entry exists.
+Log = use "log".
+D = use "std/digest".
+J = use "std/json".
+T = use "std/typedactor".
+
+Page = Record { snapshot : Log.Snapshot, cat : Log.Catalogue, json : String, etag : String }.
+Request = Type (Read (Reply (Result Page String))).
+
+_page : Log.Snapshot -> Log.Catalogue -> Page .
+_page snapshot cat =
+  json = J.render (Log.catalogueJson cat);
+  { snapshot = snapshot, cat = cat, json = json, etag = "cat-{D.sha256 json}" }.
+
+_refresh : String -> List String -> Page -> Result Page String .
+_refresh root operators prior = case Log.readSnapshot root of
+    Err why -> Err why
+  | Ok snap -> if snap == prior.snapshot then Ok prior
+      else (case Log.verifySnapshot operators snap of
+          Err why -> Err why
+        | Ok cat -> Ok (_page snap cat)).
+
+# Bind verification authority and root at creation. There is no public
+# entry point to seed a server with a catalogue from a different authority.
+open : String -> List String -> Result (Actor Request, Page) String .
+open root operators = case Log.readSnapshot root of
+    Err why -> Err why
+  | Ok snapshot -> (case Log.verifySnapshot operators snapshot of
+      Err why -> Err "cannot load catalogue: {why}"
+    | Ok cat ->
+        initial = _page snapshot cat;
+        Ok (T.start (fn self -> _serve root operators initial self), initial)).
+
+_serve : String -> List String -> Page -> Self Request -> Unit .
+_serve root operators initial self =
+  _ = Sys.loop initial (fn prior ->
+    Read reply = T.take self;
+    result = _refresh root operators prior;
+    _ = T.reply reply result;
+    (True, case result of Ok fresh -> fresh | Err _ -> prior));
+  Unit.
+
+load : Actor Request -> Result Page String .
+load cache = case T.callWithin 60000 (T.current Unit) cache Read of
+    Err why -> Err why
+  | Ok result -> result.

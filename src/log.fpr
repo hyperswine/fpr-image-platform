@@ -14,6 +14,7 @@ Store = use "store".
 Decode = use "std/decode".
 D = use "std/digest".
 F = use "std/file".
+HostFS = use "std/hostfs".
 J = use "std/json".
 P = use "std/path".
 S = use "std/string".
@@ -548,13 +549,20 @@ applyRecord operators cat sr =
 # Writers and command-line checks always replay the log under their own policy.
 Snapshot = Record { text : String, policy : String }.
 
+# An absent file is an empty input. A permissions or I/O failure must
+# never masquerade as a fresh empty log or a change in listing policy.
+snapshotText : String -> Result String String .
+snapshotText path = case HostFS.readTextIfPresent path of
+    Err why -> Err why
+  | Ok text -> Ok (O.withDefault "" text).
+
 readSnapshot : String -> Result Snapshot String .
 readSnapshot root =
   path = logPath root;
   policy = P.join root "public-listings.sha256";
-  case (if F.exists path then F.readText path else Ok "") of
+  case snapshotText path of
     Err why -> Err "read control log: {why}"
-  | Ok text -> (case (if F.exists policy then F.readText policy else Ok "") of
+  | Ok text -> (case snapshotText policy of
       Err why -> Err "read public listings: {why}"
     | Ok content -> Ok { text = text, policy = content }).
 

@@ -13,6 +13,7 @@
 
 profile extbase.
 Log = use "log".
+Cache = use "catalogue_cache".
 Crypto = use "crypto".
 Ocr = use "ocr".
 Search = use "search".
@@ -52,17 +53,23 @@ ViewerParams = Record {
 emptyViewerParams : ViewerParams .
 emptyViewerParams = { x = O.None, y = O.None, zoom = O.None, compare = O.None, highlight = O.None }.
 
+PageSize = Refine (n : Int | n >= 1 and n <= 96).
+
 Route = Type (
-    GalleryRoute String Int Int String
-  | SearchRoute String String Int Int String
+    GalleryRoute String Int PageSize String
+  | SearchRoute String String Int PageSize String
   | ImageRoute String (O.Option Int) ViewerParams
   | AlbumRoute String
-  | TagRoute String String Int Int String
-  | HandleRoute String String Int Int String
+  | TagRoute String String Int PageSize String
+  | HandleRoute String String Int PageSize String
   | NotFoundRoute String
 ).
 
+defaultPerPage : PageSize .
 defaultPerPage = 24.
+
+clampPageSize : Int -> PageSize .
+clampPageSize n = if n < 1 then 1 else if n > 96 then 96 else n.
 
 normalizeSort : String -> String .
 normalizeSort s =
@@ -74,7 +81,7 @@ parseRoute url =
   params = Enc.query query;
   sort = normalizeSort (paramOr "sort" "latest" params);
   page = clampMin 1 (paramIntOr "page" 1 params);
-  perPage = clampRange 1 96 (paramIntOr "per_page" defaultPerPage params);
+  perPage = clampPageSize (paramIntOr "per_page" defaultPerPage params);
   seed = paramOr "seed" "1" params;
   if path == "" or path == "/" then GalleryRoute sort page perPage seed
   else if path == "/search" then
@@ -214,6 +221,7 @@ Session = Record {
 
 Model = Record {
   root : String,
+  cacheActor : O.Option (Actor Cache.Request),
   verified : O.Option Log.Snapshot,
   operators : List String,
   cat : Log.Catalogue,
@@ -240,6 +248,7 @@ Proj = Record {
 initModel : String -> List String -> Log.Catalogue -> Model .
 initModel root operators cat = {
   root = root,
+  cacheActor = O.None,
   verified = O.None,
   operators = operators,
   cat = cat,
@@ -373,6 +382,15 @@ putSess s model = { model | sessions = Live.sessionPut sessionSid s model.sessio
 refresh : Model -> Model .
 refresh model =
   current = { model | ocr = Ocr.loadIndex model.root };
+  case model.cacheActor of
+    O.Some cache -> (case Cache.load cache of
+        Err _ -> current
+      | Ok page -> { current | verified = O.Some page.snapshot, cat = page.cat })
+  | O.None -> refreshLocal current.
+
+refreshLocal : Model -> Model .
+refreshLocal current =
+  model = current;
   case Log.readSnapshot model.root of
     Err _ -> current
   | Ok snapshot ->
@@ -687,7 +705,7 @@ mainContent p = case p.route of
   | AlbumRoute id -> albumView p id
   | NotFoundRoute path -> problemCard "404 Not Found" "No page exists at {path}.".
 
-sortBar : String -> String -> String -> Int -> String -> G.Node .
+sortBar : String -> String -> String -> PageSize -> String -> G.Node .
 sortBar basePath q sort perPage seed =
   nextSeed = str (C.now Unit);
   UI.hstack { UI.stack | justify = UI.Between, align = UI.Center, wrap = True, gap = 3 } [
@@ -704,17 +722,17 @@ sortBar basePath q sort perPage seed =
       perPageLink basePath q sort 48 perPage seed,
       perPageLink basePath q sort 96 perPage seed]].
 
-sortLink : String -> String -> String -> String -> Int -> String -> String -> G.Node .
+sortLink : String -> String -> String -> String -> PageSize -> String -> String -> G.Node .
 sortLink basePath q target current perPage seed label =
   tone = if target == current then UI.Accent else UI.Muted;
   UI.link { UI.txt | size = UI.Tag, tone = tone } (buildQueryUrl basePath q target 1 perPage seed) label.
 
-perPageLink : String -> String -> String -> Int -> Int -> String -> G.Node .
+perPageLink : String -> String -> String -> PageSize -> PageSize -> String -> G.Node .
 perPageLink basePath q sort n current seed =
   tone = if n == current then UI.Accent else UI.Muted;
   UI.link { UI.txt | size = UI.Tag, tone = tone } (buildQueryUrl basePath q sort 1 n seed) (str n).
 
-galleryView : Log.Catalogue -> Ocr.OcrIndex -> O.Option String -> String -> String -> String -> String -> String -> Int -> Int -> String -> List Log.FeedItem -> G.Node .
+galleryView : Log.Catalogue -> Ocr.OcrIndex -> O.Option String -> String -> String -> String -> String -> String -> Int -> PageSize -> String -> List Log.FeedItem -> G.Node .
 galleryView cat ocr ocrTerm heading subtitle basePath q sort page perPage seed items =
   total = L.length items;
   pages = if total == 0 then 1 else (total + perPage - 1) / perPage;
@@ -1066,12 +1084,10 @@ pageScript u =
 
 serveGallery : String -> String -> Int -> List String -> (Int -> Unit) -> Result String String .
 serveGallery root host port operators onReady =
-  case Log.readSnapshot root of
+  case Cache.open root operators of
     Err why -> Err why
-  | Ok snapshot -> (case Log.verifySnapshot operators snapshot of
-    Err why -> Err "cannot load catalogue: {why}"
-  | Ok cat ->
-      hcfg = { root = root, operators = operators, maxBodyBytes = 26214400 };
+  | Ok (cacheActor, initial) ->
+      hcfg = { cache = cacheActor, root = root, operators = operators, maxBodyBytes = 26214400 };
       cfg = { Live.routedDefaults |
         address = host,
         port = port,
@@ -1083,7 +1099,7 @@ serveGallery root host port operators onReady =
         ready = onReady,
         handlers = Handlers.makeHandlers hcfg };
       app = {
-        init = { (initModel root operators cat) | verified = O.Some snapshot },
+        init = { (initModel root operators initial.cat) | cacheActor = O.Some cacheActor, verified = O.Some initial.snapshot },
         update = update,
         fields = Nil,
         codec = @Msg,
@@ -1096,4 +1112,6 @@ serveGallery root host port operators onReady =
         route = RouteTo,
         title = pageTitle,
         status = pageStatus };
-      Ok (Mvu.run (Live.driver (Live.withStatus cfg app)) (Live.application app))).
+      result = Mvu.run (Live.driver (Live.withStatus cfg app)) (Live.application app);
+      _ = kill cacheActor;
+      Ok result.

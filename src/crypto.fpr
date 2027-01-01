@@ -9,6 +9,7 @@ Enc = use "std/encoding".
 F = use "std/file".
 ST = use "std/stream".
 L = use "std/list".
+Math = use "std/math".
 
 p = BITSHIFTL 1 255 - 19.
 order = BITSHIFTL 1 252 + (((350157278 * 4294967296 + 2734136534) * 4294967296 + 1477600026) * 4294967296 + 1559614445).
@@ -16,16 +17,16 @@ order = BITSHIFTL 1 252 + (((350157278 * 4294967296 + 2734136534) * 4294967296 +
 md : Int -> Int .
 md x = x % p.
 
-power : Int -> Int -> Int -> Int .
+power : Int -> Int -> (m : Math.NonZero) -> Int .
 power b e m = powerGo (b % m) e 1 m 256.
-powerGo : Int -> Int -> Int -> Int -> (fuel : Int | measure fuel) -> Int .
+powerGo : Int -> Int -> Int -> (m : Math.NonZero) -> (fuel : Int | measure fuel) -> Int .
 powerGo b e acc m fuel =
   if fuel <= 0 then acc
   else if e <= 0 then acc
   else powerGo (b * b % m) (BITSHIFTR e 1) (if band e 1 == 1 then acc * b % m else acc) m (fuel - 1).
 
 inverse : Int -> Int .
-inverse x = power x (p - 2) p.
+inverse x = if p != 0 then power x (p - 2) p else 0.
 
 d = md (0 - 121665 * inverse 121666).
 

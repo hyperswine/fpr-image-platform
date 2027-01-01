@@ -14,6 +14,7 @@ Store = use "store".
 UploadImage = use "upload_image".
 Img = use "image_header".
 Log = use "log".
+Cache = use "catalogue_cache".
 Policy = use "upload_policy".
 Crypto = use "crypto".
 D = use "std/digest".
@@ -31,6 +32,7 @@ M = use "std/sortedmap".
 registerPowBits = 12.
 
 HandlerCfg = Record {
+  cache : Actor Cache.Request,
   root : String,
   operators : List String,
   maxBodyBytes : Int
@@ -149,17 +151,17 @@ serveCatalogueReq : HandlerCfg -> ST.Stream -> { method : String, path : String,
 serveCatalogueReq cfg conn req =
   if req.method != "GET" and req.method != "HEAD" then
     writeText conn 405 "method not allowed\n"
-  else case Log.loadCatalogue cfg.operators cfg.root of
+  else case Cache.load cfg.cache of
     Err why -> writeText conn 500 "catalogue error: {why}\n"
-  | Ok cat ->
-      etag = "cat-{cat.recordCount}";
+  | Ok page ->
+      etag = page.etag;
       if etagMatches etag req.headers then
         writeResp conn 304 [
           ("etag", "\"{etag}\""),
           ("cache-control", "public, max-age=30"),
           ("access-control-allow-origin", "*")] ""
       else
-        body = if req.method == "HEAD" then "" else J.render (Log.catalogueJson cat);
+        body = if req.method == "HEAD" then "" else page.json;
         writeResp conn 200 [
           ("content-type", "application/json"),
           ("etag", "\"{etag}\""),
@@ -309,9 +311,10 @@ serveDirectImage cfg conn req wantFull =
   else
     id = extractImageId req.path;
     if not (Log.validId id) then writeText conn 404 "not found\n"
-    else case Log.loadCatalogue cfg.operators cfg.root of
+    else case Cache.load cfg.cache of
       Err why -> writeText conn 500 "catalogue error: {why}\n"
-    | Ok cat ->
+    | Ok page ->
+        cat = page.cat;
         if Log.isTombstoned cat id then
           writeText conn 410 "image {id} has been removed\n"
         else case Log.getImage cat id of
