@@ -117,11 +117,14 @@ main =
 
   # Operator promotes pub2 to Trusted
   grantRec = mustOk "grant" (Log.signRecord seed1Hex (Log.RecGrant {
-    pubkey = pub2, role = "trusted", grantedBy = pub1, note = "verified", ts = 245 }));
+    pubkey = pub2, role = Log.GrantTrusted, grantedBy = pub1, note = "verified", ts = 245 }));
   catP3 = mustOk "apply grant" (Log.applyRecord [pub1] catP2 grantRec);
   tierTrusted = Log.trustTier [pub1] catP3 pub2;
   trustedPubOk = not (isErr (Log.applyRecord [pub1] catP3 probPub));
 
+  revoke = mustOk "revoke" (Log.signRecord seed1Hex (Log.RecGrant {
+    pubkey = pub2, role = Log.GrantRevoked, grantedBy = pub1, note = "", ts = 246 }));
+  revoked = mustOk "apply revoke" (Log.applyRecord [pub1] catP3 revoke);
   # 7. Tombstone img1
   (cache, initial) = mustOk "open verified cache" (Cache.open dir [pub1]);
   hit = mustOk "warm cache" (Cache.load cache);
@@ -171,6 +174,10 @@ main =
 
   _ = F.removeAll dir;
   Test.run [
+    Test.that "grant cannot manufacture an operator" (Log.parseRole "operator" == O.None and Log.parseRole "Trusted" == O.None),
+    Test.that "signed role spellings round trip" (L.all (fn r -> Log.parseRole (Log.roleText r) == O.Some r) [Log.GrantProbation, Log.GrantTrusted, Log.GrantRevoked]),
+    Test.that "revocation denies both permission checks" (not (Log.canUploadKey [pub1] revoked pub2) and isErr (Log.checkPublishTrust [pub1] revoked pub2 1 1)),
+    Test.that "local operator authority wins" (Log.trustTier [pub2] revoked pub2 == Log.Operator),
     Test.that "cache hit uses verified snapshot" (hit.json == initial.json and hit.etag == initial.etag),
     Test.that "policy-only publication changes ETag without appending"
       (hidden.cat.recordCount == visible.cat.recordCount and hidden.etag != visible.etag and hidden.json != visible.json),
@@ -191,13 +198,13 @@ main =
     Test.that "unauthorized revision is rejected" (isErr unauthRes),
     Test.that "tampered record signature is rejected" (isErr tamperedRes),
     Test.that "browser std/signkey-prefixed Ed25519 record verifies" (not (isErr browserVerifyRes)),
-    Test.equal "new registered user starts in probation tier" "probation" tierProb,
+    Test.equal "new registered user starts in probation tier" Log.Probation tierProb,
     Test.that "probation user can publish public image" (not probPubRefused),
     Test.that "album metadata costs no image slots" (not (isErr (Log.checkPublishTrust [pub1] catP2 pub2 0 0))),
     Test.that "probation count limit applies" (isErr (Log.checkPublishTrust [pub1] catP2 pub2 20 0)),
     Test.that "probation byte limit applies" (isErr (Log.checkPublishTrust [pub1] catP2 pub2 0 Log.probationMaxBytes)),
     Test.that "public album cannot reference unlisted image" badAlbRefused,
-    Test.equal "operator Grant promotes user to trusted tier" "trusted" tierTrusted,
+    Test.equal "operator Grant promotes user to trusted tier" Log.Trusted tierTrusted,
     Test.that "trusted user can publish public image" trustedPubOk,
     Test.that "PoW leading-zero-bits check works" powOk,
     Test.equal "catalogue replays all 5 valid records" 5 catBefore.recordCount,

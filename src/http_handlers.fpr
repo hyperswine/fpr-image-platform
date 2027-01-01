@@ -239,7 +239,7 @@ registerFinish cfg conn req =
               writeJson conn 200 (J.object [
                 ("handle", J.Text handle),
                 ("ok", J.Boolean True),
-                ("tier", J.Text tier)]).
+                ("tier", J.Text (Log.tierText tier))]).
 
 # ---- /o/<hash> ---------------------------------------------------------------
 
@@ -370,7 +370,7 @@ uploadBegin cfg conn req =
             sid = Policy.batchFor pub hashes (C.now Unit);
             if not (Policy.validBatch hashes) then writeText conn 400 "expected 1 to 60 image variants" else
             tier = Log.trustTier cfg.operators cat pub;
-            writeJson conn 200 (J.object [("missing", J.strings missing), ("session", J.Text sid), ("tier", J.Text tier)]).
+            writeJson conn 200 (J.object [("missing", J.strings missing), ("session", J.Text sid), ("tier", J.Text (Log.tierText tier))]).
 
 uploadHave : HandlerCfg -> ST.Stream -> { method : String, path : String, query : String, headers : List (String, String), body : String } -> Unit .
 uploadHave cfg conn req =

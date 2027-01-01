@@ -619,7 +619,7 @@ keyStatusPill p =
   if String.len p.pubkey == 64 then
     tier = Log.trustTier p.operators p.cat p.pubkey;
     UI.hstack { UI.stack | align = UI.Center, gap = 2, wrap = True } [
-      UI.badge UI.Accent "{Log.handleForPubkey p.cat p.pubkey} · {tier}",
+      UI.badge UI.Accent "{Log.handleForPubkey p.cat p.pubkey} · {Log.tierText tier}",
       UI.button { UI.btn | kind = UI.Quiet, size = UI.Caption } (Clip.copyText "Public key" p.pubkey) "Copy pubkey",
       UI.button { UI.btn | kind = UI.Quiet, size = UI.Caption } [G.send @Msg SaveKey] "Export",
       UI.button { UI.btn | kind = UI.Quiet, size = UI.Caption } [G.send @Msg ForgetKey] "Forget"]
@@ -647,7 +647,7 @@ uploadPanel p =
       (if p.uploadVisibility == "public" then "Public uploads appear in the gallery and search." else "Unlisted uploads are visible to anyone with the link."),
     if not hasKey then
       UI.label { UI.txt | size = UI.Caption, tone = UI.Muted } "Create or import an Ed25519 key in the header to sign uploads."
-    else if tier == "anonymous" then
+    else if tier == Log.Anonymous then
       UI.hstack { UI.stack | align = UI.Center, gap = 2, wrap = True } [
         UI.label { UI.txt | size = UI.Caption, tone = UI.Muted } "Register a handle to start uploading (up to 20 images and 100 MiB on probation):",
         UI.input { UI.field | placeholder = "handle (3-24 chars)", fill = UI.Natural } [
@@ -655,10 +655,10 @@ uploadPanel p =
           G.enterWith @Msg RequestRegister @Client.regHandle,
           G.utilities [G.Width (G.Px 180)]],
         UI.button { UI.btn | kind = UI.Primary, size = UI.Caption } [G.sendWith @Msg RequestRegister @Client.regHandle] "Register"]
-    else if tier == "probation" then
+    else if tier == Log.Probation then
       UI.label { UI.txt | size = UI.Caption, tone = UI.Muted } "Probation account ({probCount}/{Log.probationMaxImages} images used). 100 MiB storage limit."
     else if not canUp then
-      UI.label { UI.txt | size = UI.Caption, tone = UI.Danger } "Account upload privileges are currently {tier}."
+      UI.label { UI.txt | size = UI.Caption, tone = UI.Danger } "Account upload privileges are currently {Log.tierText tier}."
     else UI.none Unit,
     UI.element "div" [G.own "local-upload", G.Att "data-upload-progress" "", G.Att "hidden" "", G.Att "role" "status"] [
       UI.element "progress" [G.Att "aria-label" "Uploading"] Nil,

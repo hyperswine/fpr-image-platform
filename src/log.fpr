@@ -84,9 +84,30 @@ Account = Record {
   ts : Int
 }.
 
+# Intent: signed grants cannot confer operator status. Only the local
+# operator list can do that. Preserve the exact signed JSON spellings.
+GrantRole = Type (GrantTrusted | GrantProbation | GrantRevoked).
+Tier = Type (Operator | Trusted | Probation | Revoked | Anonymous).
+
+parseRole : String -> O.Option GrantRole .
+parseRole "trusted" = O.Some GrantTrusted.
+parseRole "probation" = O.Some GrantProbation.
+parseRole "revoked" = O.Some GrantRevoked.
+parseRole _ = O.None.
+
+roleText GrantTrusted = "trusted".
+roleText GrantProbation = "probation".
+roleText GrantRevoked = "revoked".
+
+tierText Operator = "operator".
+tierText Trusted = "trusted".
+tierText Probation = "probation".
+tierText Revoked = "revoked".
+tierText Anonymous = "anonymous".
+
 GrantEntry = Record {
   pubkey : String,
-  role : String,
+  role : GrantRole,
   grantedBy : String,
   note : String,
   ts : Int
@@ -163,7 +184,7 @@ validVisibility : String -> Bool .
 validVisibility v = v == "public" or v == "unlisted".
 
 validGrantRole : String -> Bool .
-validGrantRole r = r == "trusted" or r == "probation" or r == "revoked".
+validGrantRole r = O.isSome (parseRole r).
 
 extForMime : String -> String .
 extForMime mime =
@@ -181,24 +202,24 @@ logPath root = P.join root "control.log".
 #   "probation" -- registered handle without trusted grant (public or unlisted, subject to quota)
 #   "revoked"   -- explicitly revoked via RecGrant role="revoked"
 #   "anonymous" -- unregistered key
-trustTier : List String -> Catalogue -> String -> String .
+trustTier : List String -> Catalogue -> String -> Tier .
 trustTier operators cat pub =
-  if String.len pub != 64 then "anonymous"
-  else if operators == Nil or L.member pub operators then "operator"
+  if String.len pub != 64 then Anonymous
+  else if operators == Nil or L.member pub operators then Operator
   else case M.get pub cat.grants of
-    O.Some g ->
-      if g.role == "trusted" then "trusted"
-      else if g.role == "revoked" then "revoked"
-      else if M.member pub cat.accounts then "probation"
-      else "anonymous"
-  | O.None ->
-      if M.member pub cat.accounts then "probation"
-      else "anonymous".
+    O.Some g -> (case g.role of
+        GrantTrusted -> Trusted
+      | GrantRevoked -> Revoked
+      | GrantProbation -> if M.member pub cat.accounts then Probation else Anonymous)
+  | O.None -> if M.member pub cat.accounts then Probation else Anonymous.
 
 canUploadKey : List String -> Catalogue -> String -> Bool .
-canUploadKey operators cat pub =
-  tier = trustTier operators cat pub;
-  tier == "operator" or tier == "trusted" or tier == "probation".
+canUploadKey operators cat pub = case trustTier operators cat pub of
+    Operator -> True
+  | Trusted -> True
+  | Probation -> True
+  | Revoked -> False
+  | Anonymous -> False.
 
 probationUsage : Catalogue -> String -> (Int, Int) .
 probationUsage cat pub =
@@ -314,7 +335,7 @@ payloadToJson rec = case rec of
       ("kind", J.Text "Grant"),
       ("note", J.Text g.note),
       ("pubkey", J.Text g.pubkey),
-      ("role", J.Text g.role),
+      ("role", J.Text (roleText g.role)),
       ("ts", J.Integer g.ts)].
 
 signingMessage : RecordKind -> String .
@@ -435,8 +456,8 @@ payloadFromJson v =
       | _ -> Err "Tombstone missing required fields")
   | O.Some "Grant" -> (case (J.stringField "pubkey" v, J.stringField "role" v, J.stringField "granted_by" v, J.intField "ts" v) of
         (O.Some pub, O.Some role, O.Some by, O.Some ts) ->
-          if not (validGrantRole role) then Err "invalid grant role: {role}"
-          else Ok (RecGrant { pubkey = pub, role = role, grantedBy = by, note = J.stringOr "" "note" v, ts = ts })
+          (case parseRole role of O.None -> Err "invalid grant role: {role}"
+          | O.Some parsed -> Ok (RecGrant { pubkey = pub, role = parsed, grantedBy = by, note = J.stringOr "" "note" v, ts = ts }))
       | _ -> Err "Grant missing required fields")
   | O.Some other -> Err "unknown record kind: {other}".
 
@@ -455,15 +476,16 @@ decodeSignedRecord line =
 # Albums group existing objects. They never consume another image slot.
 checkPublishTrust : List String -> Catalogue -> String -> Int -> Int -> Result Unit String .
 checkPublishTrust operators cat pub addedImages addedBytes =
-  tier = trustTier operators cat pub;
-  if tier == "operator" or tier == "trusted" then Ok Unit
-  else if tier == "probation" then
+  case trustTier operators cat pub of
+    Operator -> Ok Unit
+  | Trusted -> Ok Unit
+  | Probation ->
     (cnt, usedBytes) = probationUsage cat pub;
     if cnt + addedImages > probationMaxImages then Err "probation quota exceeded (max {probationMaxImages} images)"
     else if usedBytes + addedBytes > probationMaxBytes then Err "probation storage quota exceeded (max 100 MiB)"
     else Ok Unit
-  else if tier == "revoked" then Err "account upload privileges have been revoked"
-  else Err "key must be registered or allowlisted before publishing".
+  | Revoked -> Err "account upload privileges have been revoked"
+  | Anonymous -> Err "key must be registered or allowlisted before publishing".
 
 publicAlbumHasUnlisted : Catalogue -> AlbumEntry -> Bool .
 publicAlbumHasUnlisted cat alb =
@@ -624,7 +646,7 @@ withWriter root action =
 acceptSubmission operators cat sr = case sr.payload of
     RecRevise img ->
       if not (canUploadKey operators cat img.pubkey) then Err "account cannot revise images"
-      else if trustTier operators cat img.pubkey == "probation" then
+      else if trustTier operators cat img.pubkey == Probation then
         (case applyRecord operators cat sr of
             Err why -> Err why
           | Ok next -> (case checkPublishTrust operators next img.pubkey 0 0 of

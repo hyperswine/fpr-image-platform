@@ -271,13 +271,14 @@ grantCommand opts operands =
     targetPub = S.toLower (optVal "pubkey" "" opts);
     role = S.toLower (optVal "role" "" opts);
     note = optVal "note" "" opts;
-    if not (Log.validGrantRole role) then PR.fail 2 "ip grant: --role must be trusted, probation, or revoked"
-    else case readSeedHex (optVal "key" "" opts) of
+    case Log.parseRole role of
+      O.None -> PR.fail 2 "ip grant: --role must be trusted, probation, or revoked"
+    | O.Some parsed -> case readSeedHex (optVal "key" "" opts) of
       Err why -> PR.fail 1 "ip grant: {why}"
     | Ok seedHex -> (case Crypto.publicKeyHex seedHex of
         Err why -> PR.fail 1 "ip grant: {why}"
       | Ok opPub ->
-          rec = Log.RecGrant { pubkey = targetPub, role = role, grantedBy = opPub, note = note, ts = C.now Unit };
+          rec = Log.RecGrant { pubkey = targetPub, role = parsed, grantedBy = opPub, note = note, ts = C.now Unit };
           case Log.signRecord seedHex rec of
             Err why -> PR.fail 1 "ip grant: {why}"
           | Ok sr -> (case Log.appendRecord Nil root sr of
